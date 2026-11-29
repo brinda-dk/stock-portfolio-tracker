@@ -49,6 +49,112 @@ def prepare_chart_data(prices):
     }
 
 
+def prepare_analytics_chart_data(holdings, historical_by_stock):
+    """Build normalized historical close series for stocks with usable history."""
+    indexed_series = {}
+    all_dates = set()
+    for holding in holdings:
+        observations = historical_by_stock.get(holding["stock_id"], [])
+        valid = []
+        for observation in observations:
+            price_date = observation.get("price_date")
+            close_price = observation.get("close_price")
+            if price_date is None or close_price is None:
+                continue
+            try:
+                close_price = Decimal(str(close_price))
+            except (InvalidOperation, TypeError, ValueError):
+                continue
+            if close_price.is_finite() and close_price > 0:
+                valid.append((price_date, close_price))
+        valid.sort(key=lambda item: item[0])
+        if len(valid) < 2:
+            continue
+
+        baseline = valid[0][1]
+        indexed_series[holding["symbol"]] = {
+            price_date: close_price / baseline * Decimal("100")
+            for price_date, close_price in valid
+        }
+        all_dates.update(price_date for price_date, _ in valid)
+
+    labels = sorted(all_dates)
+    return {
+        "labels": [price_date.isoformat() for price_date in labels],
+        "datasets": [
+            {
+                "label": symbol,
+                "data": [
+                    float(values[price_date]) if price_date in values else None
+                    for price_date in labels
+                ],
+            }
+            for symbol, values in indexed_series.items()
+        ],
+    }
+
+
+def apply_market_quotes(holdings, quotes, valuation_currency="USD"):
+    """Apply reliable provider quotes without combining unlike currencies."""
+    updated = []
+    for holding in holdings:
+        item = dict(holding)
+        quote = quotes.get(item["symbol"], {})
+        currency = str(quote.get("currency") or "").strip().upper()
+        if quote.get("status") == "available":
+            if currency != valuation_currency:
+                item.update(
+                    current_price=None,
+                    price_date=None,
+                    price_status="unsupported_currency",
+                    price_currency=currency or None,
+                    price_source=None,
+                    market_value=None,
+                    unrealized_profit_loss=None,
+                    return_percentage=None,
+                )
+                item["total_profit_loss"] = item["realized_profit_loss"]
+                updated.append(item)
+                continue
+            try:
+                price = Decimal(str(quote["price"]))
+            except (KeyError, InvalidOperation, TypeError, ValueError):
+                price = None
+            if price is not None and price.is_finite() and price > 0:
+                quote_date = None
+                quote_datetime = quote.get("datetime")
+                if quote_datetime:
+                    try:
+                        quote_date = date.fromisoformat(str(quote_datetime)[:10])
+                    except ValueError:
+                        quote_date = None
+                market_value = item["current_quantity"] * price
+                unrealized = market_value - item["remaining_cost_basis"]
+                item.update(
+                    current_price=price,
+                    price_date=quote_date,
+                    price_status="available",
+                    price_currency=currency,
+                    price_source="provider",
+                    market_value=market_value,
+                    unrealized_profit_loss=unrealized,
+                    return_percentage=(
+                        unrealized / item["remaining_cost_basis"] * Decimal("100")
+                        if item["remaining_cost_basis"] > 0
+                        else None
+                    ),
+                )
+                item["total_profit_loss"] = item["realized_profit_loss"] + unrealized
+                updated.append(item)
+                continue
+        item["price_source"] = (
+            "historical" if item.get("market_value") is not None else None
+        )
+        item["price_currency"] = valuation_currency if item.get("market_value") is not None else None
+        updated.append(item)
+    return updated
+
+
 def list_historical_prices(
     connection: MySQLConnection,
     stock_id: int,
@@ -131,11 +237,7 @@ def upsert_historical_prices(connection: MySQLConnection, stock_id: int, rows):
                 )
                 VALUES (%s, %s, %s, %s, %s, %s, %s)
                 ON DUPLICATE KEY UPDATE
-                    open_price = VALUES(open_price),
-                    high_price = VALUES(high_price),
-                    low_price = VALUES(low_price),
-                    close_price = VALUES(close_price),
-                    volume = VALUES(volume)
+                    price_id = historical_prices.price_id
                 """,
                 (
                     stock_id,
@@ -147,7 +249,7 @@ def upsert_historical_prices(connection: MySQLConnection, stock_id: int, rows):
                     row["volume"],
                 ),
             )
-            saved += 1
+            saved += cursor.rowcount > 0
         connection.commit()
         return saved
     except Exception:

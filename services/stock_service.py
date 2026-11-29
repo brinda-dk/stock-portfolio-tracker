@@ -53,6 +53,12 @@ def create_stock(
     cursor = connection.cursor()
     try:
         cursor.execute(
+            "SELECT stock_id FROM stocks WHERE symbol = %s",
+            (symbol,),
+        )
+        if cursor.fetchone() is not None:
+            return False
+        cursor.execute(
             """
             INSERT INTO stocks (symbol, company_name, exchange_name)
             VALUES (%s, %s, %s)

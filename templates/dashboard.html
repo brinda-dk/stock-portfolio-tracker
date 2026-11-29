@@ -14,8 +14,12 @@
             <span class="status-chip"><span></span> Account active</span>
         </div>
 
+        {% if market_data_message %}
+            <div class="alert alert-warning" role="alert">{{ market_data_message }}</div>
+        {% endif %}
+
         <section class="metric-grid" aria-label="Portfolio summary">
-            <div class="metric-card"><span class="metric-label">Portfolio value</span><strong>{{ "${:,.2f}".format(total_value) if total_value is not none else "—" }}</strong><small>{{ "Latest recorded prices" if total_value is not none else "Price unavailable" }}</small></div>
+            <div class="metric-card"><span class="metric-label">Portfolio value</span><strong>{{ "${:,.2f}".format(total_value) if total_value is not none else "—" }}</strong><small>{{ "Latest available USD prices" if total_value is not none else "Price unavailable" }}</small></div>
             <div class="metric-card"><span class="metric-label">Remaining cost basis</span><strong>{{ "${:,.2f}".format(total_cost) }}</strong><small>Weighted-average method</small></div>
             <div class="metric-card"><span class="metric-label">Unrealized P/L</span><strong>{{ "${:,.2f}".format(unrealized) if unrealized is not none else "—" }}</strong><small>{{ "Based on latest close" if unrealized is not none else "Price unavailable" }}</small></div>
             <div class="metric-card"><span class="metric-label">Realized P/L</span><strong>${{ "{:,.2f}".format(realized) }}</strong><small>Weighted-average method</small></div>
@@ -78,10 +82,13 @@
                                     <td>
                                         {% if holding.price_status == "available" %}
                                             ${{ "{:,.2f}".format(holding.current_price) }}
-                                            <small>{{ holding.price_date.strftime("%d %b %Y") }}</small>
+                                            <small>{% if holding.price_source == "provider" %}Latest provider quote{% elif holding.price_date %}{{ holding.price_date.strftime("%d %b %Y") }}{% endif %}</small>
                                         {% elif holding.price_status == "stale" %}
                                             Price stale
                                             <small>Latest: {{ holding.price_date.strftime("%d %b %Y") }}</small>
+                                        {% elif holding.price_status == "unsupported_currency" %}
+                                            Non-USD quote unavailable
+                                            <small>{{ holding.price_currency or "Currency not provided" }} is not included in USD totals</small>
                                         {% else %}
                                             Price unavailable
                                         {% endif %}

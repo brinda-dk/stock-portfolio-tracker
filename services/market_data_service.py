@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import time
 from decimal import Decimal, InvalidOperation
@@ -9,6 +10,7 @@ from urllib.error import HTTPError, URLError
 
 
 DEFAULT_TIMEOUT_SECONDS = 8.0
+DEFAULT_HISTORY_OUTPUTSIZE = 365
 _CACHE = {}
 _CACHE_TTL_SECONDS = 300
 _QUOTE_CACHE = {}
@@ -19,7 +21,21 @@ class MarketDataError(Exception):
     """A safe, user-facing market-data provider error."""
 
 
+def _request_timeout(timeout):
+    if timeout is None:
+        return DEFAULT_TIMEOUT_SECONDS
+    try:
+        timeout = float(timeout)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("Request timeout must be a positive number.") from exc
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("Request timeout must be a positive number.")
+    return timeout
+
+
 def normalize_provider_symbol(symbol: str) -> str:
+    if not isinstance(symbol, str):
+        raise ValueError("The provider returned an invalid stock symbol.")
     symbol = "".join((symbol or "").upper().split())
     if not symbol or len(symbol) > 20:
         raise ValueError("The provider returned an invalid stock symbol.")
@@ -52,6 +68,8 @@ def _write_cache(query: str, results):
 
 def search_twelve_data(query: str, api_key: str | None = None, timeout=None):
     """Search Twelve Data symbol metadata; never returns fabricated data."""
+    if not isinstance(query, str):
+        raise ValueError("Enter a company name or ticker symbol.")
     query = (query or "").strip()
     if not query:
         raise ValueError("Enter a company name or ticker symbol.")
@@ -63,6 +81,7 @@ def search_twelve_data(query: str, api_key: str | None = None, timeout=None):
         raise MarketDataError(
             "Stock search is not configured. Add TWELVE_DATA_API_KEY to your local .env file."
         )
+    timeout = _request_timeout(timeout)
 
     cached = _read_cache(query)
     if cached is not None:
@@ -75,8 +94,6 @@ def search_twelve_data(query: str, api_key: str | None = None, timeout=None):
         f"https://api.twelvedata.com/symbol_search?{parameters}",
         headers={"Accept": "application/json"},
     )
-    timeout = DEFAULT_TIMEOUT_SECONDS if timeout is None else timeout
-
     try:
         with urlopen(request, timeout=timeout) as response:
             payload = json.loads(response.read().decode("utf-8"))
@@ -129,19 +146,29 @@ def search_twelve_data(query: str, api_key: str | None = None, timeout=None):
 
 def get_twelve_data_quotes(symbols, api_key: str | None = None, timeout=None):
     """Fetch a batch quote once and reuse the existing short-lived cache."""
+    if isinstance(symbols, (str, bytes)):
+        raise ValueError("Supply stock symbols as a collection.")
+    try:
+        iterator = iter(symbols)
+    except TypeError as exc:
+        raise ValueError("Supply stock symbols as a collection.") from exc
+
     normalized = []
     seen = set()
-    for symbol in symbols:
+    for symbol in iterator:
+        if not isinstance(symbol, str):
+            raise ValueError("A valid stock symbol is required.")
         try:
-            provider_symbol = normalize_provider_symbol(str(symbol))
-        except ValueError:
-            continue
+            provider_symbol = normalize_provider_symbol(symbol)
+        except ValueError as exc:
+            raise ValueError("A valid stock symbol is required.") from exc
         if provider_symbol not in seen:
             seen.add(provider_symbol)
             normalized.append(provider_symbol)
     if not normalized:
         return {}
 
+    timeout = _request_timeout(timeout)
     api_key = (api_key if api_key is not None else os.getenv("TWELVE_DATA_API_KEY", "")).strip()
     if not api_key:
         return {symbol: {"status": "unavailable", "message": "Market-data provider is not configured"} for symbol in normalized}
@@ -165,10 +192,15 @@ def get_twelve_data_quotes(symbols, api_key: str | None = None, timeout=None):
             headers={"Accept": "application/json"},
         )
         try:
-            with urlopen(request, timeout=DEFAULT_TIMEOUT_SECONDS if timeout is None else timeout) as response:
+            with urlopen(request, timeout=timeout) as response:
                 payload = json.loads(response.read().decode("utf-8"))
         except HTTPError as exc:
-            message = "Market-data provider rate limited" if exc.code == 429 else "Market-data provider error"
+            if exc.code == 429:
+                message = "Market-data provider rate limited"
+            elif exc.code in {401, 403}:
+                message = "Market-data API key was rejected"
+            else:
+                message = "Market-data provider error"
             payload = {"status": "error", "message": message}
         except (URLError, TimeoutError, OSError, json.JSONDecodeError, UnicodeDecodeError):
             payload = {"status": "error", "message": "Market-data provider could not be reached"}
@@ -191,7 +223,13 @@ def get_twelve_data_quotes(symbols, api_key: str | None = None, timeout=None):
                     percent = float(item["percent_change"]) if item.get("percent_change") not in (None, "") else None
                 except (KeyError, TypeError, ValueError, OverflowError):
                     price = change = percent = None
-                if price is not None and price < 0:
+                if (
+                    price is not None
+                    and (not math.isfinite(price) or price <= 0)
+                ) or any(
+                    value is not None and not math.isfinite(value)
+                    for value in (change, percent)
+                ):
                     price = change = percent = None
                 quote_datetime = str(item.get("datetime", "")).strip() or None
                 quote_status = "available" if price is not None else "missing"
@@ -246,6 +284,18 @@ def get_twelve_data_time_series(
     except ValueError as exc:
         raise MarketDataError(str(exc)) from exc
 
+    if start_date is not None and (
+        not isinstance(start_date, date) or isinstance(start_date, datetime)
+    ):
+        raise ValueError("Start date must be a date.")
+    if end_date is not None and (
+        not isinstance(end_date, date) or isinstance(end_date, datetime)
+    ):
+        raise ValueError("End date must be a date.")
+    if start_date is not None and end_date is not None and start_date > end_date:
+        raise ValueError("Start date cannot be after end date.")
+
+    timeout = _request_timeout(timeout)
     api_key = (api_key if api_key is not None else os.getenv("TWELVE_DATA_API_KEY", "")).strip()
     if not api_key:
         raise MarketDataError(
@@ -265,7 +315,7 @@ def get_twelve_data_time_series(
     parameters = {
         "symbol": symbol,
         "interval": "1day",
-        "outputsize": "5000",
+        "outputsize": str(DEFAULT_HISTORY_OUTPUTSIZE),
         "apikey": api_key,
     }
     if start_date:
@@ -281,16 +331,17 @@ def get_twelve_data_time_series(
         headers={"Accept": "application/json"},
     )
     try:
-        with urlopen(
-            request,
-            timeout=DEFAULT_TIMEOUT_SECONDS if timeout is None else timeout,
-        ) as response:
+        with urlopen(request, timeout=timeout) as response:
             payload = json.loads(response.read().decode("utf-8"))
     except HTTPError as exc:
         if exc.code == 429:
             raise MarketDataError("The provider is rate limited. Please try again shortly.") from exc
         if exc.code in {401, 403}:
             raise MarketDataError("The market-data API key was rejected.") from exc
+        if exc.code == 404:
+            raise MarketDataError(
+                "The provider does not support this symbol or instrument."
+            ) from exc
         raise MarketDataError("The provider could not return historical data.") from exc
     except (URLError, TimeoutError, OSError):
         raise MarketDataError("The provider timed out or could not be reached.")
@@ -301,15 +352,37 @@ def get_twelve_data_time_series(
         raise MarketDataError("The provider returned an unexpected response.")
     if payload.get("status") == "error":
         message = str(payload.get("message", "")).lower()
-        if "rate" in message or "limit" in message:
+        code = str(payload.get("code", "")).lower()
+        if code in {"429", "4290"} or any(
+            word in message for word in ("rate", "limit", "quota", "credit")
+        ):
             raise MarketDataError("The provider is rate limited. Please try again shortly.")
-        if "apikey" in message or "api key" in message:
+        if code in {"401", "403"} or "apikey" in message or "api key" in message:
             raise MarketDataError("The market-data API key was rejected.")
+        unsupported_symbol = (
+            "symbol" in message
+            and any(
+                word in message
+                for word in ("invalid", "not found", "unsupported", "not supported")
+            )
+        )
+        unsupported_instrument = (
+            "instrument" in message
+            and any(word in message for word in ("unsupported", "not supported"))
+        )
+        if code == "404" or unsupported_symbol or unsupported_instrument:
+            raise MarketDataError(
+                "The provider does not support this symbol or instrument."
+            )
         raise MarketDataError("The provider could not return historical data.")
 
     values = payload.get("values")
     if not isinstance(values, list):
         raise MarketDataError("The provider returned no historical OHLCV observations.")
+    if not values:
+        raise MarketDataError(
+            "The provider returned no historical observations for this symbol and date range."
+        )
 
     rows = []
     for item in values:
@@ -322,15 +395,28 @@ def get_twelve_data_time_series(
             high_price = Decimal(str(item["high"]))
             low_price = Decimal(str(item["low"]))
             close_price = Decimal(str(item["close"]))
-            volume = int(Decimal(str(item.get("volume", "0"))))
+            volume_value = Decimal(str(item.get("volume", "0")))
         except (KeyError, InvalidOperation, TypeError, ValueError):
             continue
+        if start_date is not None and price_date < start_date:
+            continue
+        if end_date is not None and price_date > end_date:
+            continue
+        if (
+            not volume_value.is_finite()
+            or volume_value < 0
+            or volume_value != volume_value.to_integral_value()
+        ):
+            continue
+        volume = int(volume_value)
         if (
             any(
                 not value.is_finite() or value < 0
                 for value in (open_price, high_price, low_price, close_price)
             )
-            or volume < 0
+            or low_price > high_price
+            or low_price > min(open_price, close_price)
+            or high_price < max(open_price, close_price)
         ):
             continue
         rows.append({
@@ -341,6 +427,10 @@ def get_twelve_data_time_series(
             "close_price": close_price,
             "volume": volume,
         })
+    if not rows:
+        raise MarketDataError(
+            "The provider returned no valid daily OHLCV observations for this symbol and date range."
+        )
     rows.sort(key=lambda row: row["price_date"])
     _TIME_SERIES_CACHE[cache_key] = {
         "expires_at": now + _CACHE_TTL_SECONDS,

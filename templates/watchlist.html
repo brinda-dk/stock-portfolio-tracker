@@ -62,13 +62,6 @@
                                             <span class="{{ 'change-positive' if entry.quote.change > 0 else 'change-negative' if entry.quote.change < 0 else 'change-neutral' }}">
                                                 {{ "{:+,.2f}".format(entry.quote.change) }} ({{ "{:+,.2f}".format(entry.quote.percent_change) }}%)
                                             </span>
-                                        {% elif search_term %}
-                                            <div class="empty-result panel-card">
-                                                <span class="empty-icon">⌕</span>
-                                                <h2>No watchlist matches</h2>
-                                                <p>No saved securities match “{{ search_term }}”. Try another symbol or company name.</p>
-                                                <a class="btn-gold empty-action" href="{{ url_for('watchlist') }}">Clear filter <span>→</span></a>
-                                            </div>
                                         {% else %}
                                             <span class="muted-cell">Unavailable</span>
                                         {% endif %}
@@ -86,6 +79,13 @@
                     </table>
                 </div>
             </section>
+        {% elif search_term %}
+            <div class="empty-result panel-card">
+                <span class="empty-icon">⌕</span>
+                <h2>No watchlist matches</h2>
+                <p>No saved securities match “{{ search_term }}”. Try another symbol or company name.</p>
+                <a class="btn-gold empty-action" href="{{ url_for('watchlist') }}">Clear filter <span>→</span></a>
+            </div>
         {% else %}
             <div class="empty-result panel-card">
                 <span class="empty-icon">◇</span>

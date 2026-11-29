@@ -1,9 +1,13 @@
-from unittest.mock import Mock
-
+import json
 from datetime import date, timedelta
 from decimal import Decimal, ROUND_HALF_UP
+from unittest.mock import MagicMock, Mock, patch
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlparse
 
-from mysql.connector import IntegrityError
+import pytest
+
+from mysql.connector import IntegrityError, ProgrammingError
 from services.user_service import (
     create_user,
     hash_user_password,
@@ -18,7 +22,10 @@ from services.stock_service import (
 )
 from services.market_data_service import (
     MarketDataError,
+    get_twelve_data_quotes,
     normalize_provider_symbol,
+    search_twelve_data,
+    get_twelve_data_time_series,
 )
 from services.transaction_service import (
     get_holdings,
@@ -26,15 +33,16 @@ from services.transaction_service import (
     _position_from_transactions,
 )
 from services.analytics_service import (
+    apply_market_quotes,
     calculate_sma,
     import_historical_csv,
     portfolio_analytics,
+    prepare_analytics_chart_data,
     prepare_chart_data,
     upsert_historical_prices,
     calculate_portfolio_risk,
     validate_risk_threshold,
 )
-from services.market_data_service import get_twelve_data_time_series, MarketDataError
 
 
 def test_sma_sorts_dates_and_returns_only_complete_windows():
@@ -72,6 +80,28 @@ def test_chart_data_contains_close_and_sma_series_in_date_order():
         "close": [10.0, 20.0],
         "sma20": [None, None],
         "sma50": [None, None],
+    }
+
+
+def test_analytics_chart_data_normalizes_valid_closes_and_requires_two_points():
+    holdings = [
+        {"stock_id": 7, "symbol": "AAPL"},
+        {"stock_id": 8, "symbol": "MSFT"},
+    ]
+    historical = {
+        7: [
+            {"price_date": date(2026, 1, 2), "close_price": Decimal("20")},
+            {"price_date": date(2026, 1, 1), "close_price": Decimal("10")},
+            {"price_date": date(2026, 1, 3), "close_price": Decimal("NaN")},
+        ],
+        8: [
+            {"price_date": date(2026, 1, 2), "close_price": Decimal("5")},
+        ],
+    }
+
+    assert prepare_analytics_chart_data(holdings, historical) == {
+        "labels": ["2026-01-01", "2026-01-02"],
+        "datasets": [{"label": "AAPL", "data": [100.0, 200.0]}],
     }
 
 
@@ -261,6 +291,7 @@ def test_historical_csv_rejects_duplicate_rows_before_database_write():
 
 def test_upsert_historical_prices_is_atomic_and_parameterized():
     connection = Mock()
+    connection.cursor.return_value.rowcount = 1
     rows = [{
         "price_date": date(2026, 11, 24),
         "open_price": Decimal("220"),
@@ -285,6 +316,284 @@ def test_upsert_historical_prices_is_atomic_and_parameterized():
         Decimal("225"),
         1000,
     )
+
+
+def test_upsert_historical_prices_rolls_back_on_insert_failure():
+    connection = Mock()
+    connection.cursor.return_value.execute.side_effect = ProgrammingError(
+        "invalid historical-price write"
+    )
+    rows = [{
+        "price_date": date(2026, 11, 24),
+        "open_price": Decimal("220"),
+        "high_price": Decimal("230"),
+        "low_price": Decimal("218"),
+        "close_price": Decimal("225"),
+        "volume": 1000,
+    }]
+
+    with pytest.raises(ProgrammingError, match="invalid historical-price write"):
+        upsert_historical_prices(connection, 8, rows)
+
+    connection.start_transaction.assert_called_once()
+    connection.rollback.assert_called_once()
+    connection.commit.assert_not_called()
+    connection.cursor.return_value.close.assert_called_once()
+
+
+def test_historical_provider_duplicate_does_not_replace_saved_observation():
+    connection = Mock()
+    connection.cursor.return_value.rowcount = 0
+    rows = [{
+        "price_date": date(2026, 11, 24),
+        "open_price": Decimal("220"),
+        "high_price": Decimal("230"),
+        "low_price": Decimal("218"),
+        "close_price": Decimal("225"),
+        "volume": 1000,
+    }]
+
+    assert upsert_historical_prices(connection, 7, rows) == 0
+
+    query = connection.cursor.return_value.execute.call_args.args[0]
+    assert "price_id = historical_prices.price_id" in query
+    connection.commit.assert_called_once()
+
+
+def test_provider_search_parses_verified_results_without_exposing_key():
+    from services import market_data_service
+
+    market_data_service._CACHE.clear()
+    response = MagicMock()
+    response.__enter__.return_value.read.return_value = json.dumps({
+        "data": [{
+            "symbol": "AAPL",
+            "instrument_name": "Apple Inc.",
+            "exchange": "NASDAQ",
+            "country": "United States",
+            "currency": "USD",
+        }]
+    }).encode()
+
+    with patch("services.market_data_service.urlopen", return_value=response) as urlopen:
+        results = search_twelve_data("Apple", api_key="test-key", timeout=2)
+
+    assert results[0]["symbol"] == "AAPL"
+    assert results[0]["company_name"] == "Apple Inc."
+    assert results[0]["exchange_name"] == "NASDAQ"
+    assert "test-key" not in repr(results)
+    assert urlopen.call_args.kwargs["timeout"] == 2
+
+
+def test_provider_search_rejects_empty_query_and_missing_key():
+    with pytest.raises(ValueError, match="Enter a company"):
+        search_twelve_data(" ")
+    with pytest.raises(MarketDataError, match="not configured"):
+        search_twelve_data("AAPL", api_key="")
+
+
+def test_provider_search_reports_rate_limit_without_revealing_key():
+    from services import market_data_service
+
+    market_data_service._CACHE.clear()
+    error = HTTPError("https://api.twelvedata.com/symbol_search", 429, "limited", {}, None)
+    with patch("services.market_data_service.urlopen", side_effect=error):
+        with pytest.raises(MarketDataError, match="rate limited") as raised:
+            search_twelve_data("AAPL", api_key="test-key")
+
+    assert "test-key" not in str(raised.value)
+
+
+def test_provider_quote_returns_real_price_and_rejects_non_finite_values():
+    from services import market_data_service
+
+    market_data_service._QUOTE_CACHE.clear()
+    response = MagicMock()
+    response.__enter__.return_value.read.return_value = json.dumps({
+        "AAPL": {
+            "close": "123.45",
+            "change": "1.25",
+            "percent_change": "1.02",
+            "currency": "USD",
+            "datetime": "2026-11-28",
+        },
+        "BAD": {
+            "close": "NaN",
+            "change": "Infinity",
+            "percent_change": "0",
+            "currency": "USD",
+            "datetime": "2026-11-28",
+        },
+    }).encode()
+
+    with patch("services.market_data_service.urlopen", return_value=response):
+        quotes = get_twelve_data_quotes(["AAPL", "BAD"], api_key="test-key")
+
+    assert quotes["AAPL"]["status"] == "available"
+    assert quotes["AAPL"]["price"] == 123.45
+    assert quotes["AAPL"]["currency"] == "USD"
+    assert quotes["BAD"]["status"] == "missing"
+
+
+def test_provider_quote_rejects_invalid_symbols_before_network_request():
+    with patch("services.market_data_service.urlopen") as urlopen:
+        with pytest.raises(ValueError, match="valid stock symbol"):
+            get_twelve_data_quotes(["AAPL!"], api_key="test-key")
+
+    urlopen.assert_not_called()
+
+
+def test_provider_history_validates_symbol_and_parses_only_valid_observations():
+    from services import market_data_service
+
+    market_data_service._TIME_SERIES_CACHE.clear()
+    response = MagicMock()
+    response.__enter__.return_value.read.return_value = json.dumps({
+        "status": "ok",
+        "values": [
+            {
+                "datetime": "2026-11-26",
+                "open": "9",
+                "high": "11",
+                "low": "8",
+                "close": "10",
+                "volume": "900",
+            },
+            {
+                "datetime": "2026-11-27",
+                "open": "10",
+                "high": "12",
+                "low": "9",
+                "close": "11",
+                "volume": "1000",
+            },
+            {
+                "datetime": "2026-11-28",
+                "open": "10",
+                "high": "8",
+                "low": "9",
+                "close": "11",
+                "volume": "1000.5",
+            },
+        ],
+    }).encode()
+
+    with patch(
+        "services.market_data_service.urlopen",
+        return_value=response,
+    ) as urlopen:
+        rows = get_twelve_data_time_series(
+            "AAPL",
+            start_date=date(2026, 11, 27),
+            end_date=date(2026, 11, 30),
+            api_key="test-key",
+        )
+
+    assert rows == [{
+        "price_date": date(2026, 11, 27),
+        "open_price": Decimal("10"),
+        "high_price": Decimal("12"),
+        "low_price": Decimal("9"),
+        "close_price": Decimal("11"),
+        "volume": 1000,
+    }]
+    request = urlopen.call_args.args[0]
+    request_params = parse_qs(urlparse(request.full_url).query)
+    assert request_params["symbol"] == ["AAPL"]
+    assert request_params["interval"] == ["1day"]
+    assert request_params["outputsize"] == ["365"]
+    assert request_params["start_date"] == ["2026-11-27"]
+    assert request_params["end_date"] == ["2026-11-30"]
+    with pytest.raises(MarketDataError, match="invalid stock symbol"):
+        get_twelve_data_time_series("AAPL!", api_key="test-key")
+    with pytest.raises(ValueError, match="after end date"):
+        get_twelve_data_time_series(
+            "AAPL",
+            start_date=date(2026, 12, 1),
+            end_date=date(2026, 11, 30),
+            api_key="test-key",
+        )
+
+
+def test_provider_history_requires_key_without_making_request():
+    with patch("services.market_data_service.urlopen") as urlopen:
+        with pytest.raises(MarketDataError, match="not configured"):
+            get_twelve_data_time_series("AAPL", api_key="")
+
+    urlopen.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("status_code", "message"),
+    [
+        (429, "rate limited"),
+        (403, "API key was rejected"),
+        (404, "does not support this symbol"),
+    ],
+)
+def test_provider_history_http_errors_are_reported_safely(status_code, message):
+    error = HTTPError(
+        "https://api.twelvedata.com/time_series",
+        status_code,
+        "provider error",
+        {},
+        None,
+    )
+    with patch("services.market_data_service.urlopen", side_effect=error):
+        with pytest.raises(MarketDataError, match=message):
+            get_twelve_data_time_series("AAPL", api_key="test-key")
+
+
+def test_provider_history_empty_response_is_reported():
+    from services import market_data_service
+
+    market_data_service._TIME_SERIES_CACHE.clear()
+    response = MagicMock()
+    response.__enter__.return_value.read.return_value = json.dumps({
+        "status": "ok",
+        "values": [],
+    }).encode()
+    with patch("services.market_data_service.urlopen", return_value=response):
+        with pytest.raises(MarketDataError, match="no historical observations"):
+            get_twelve_data_time_series("AAPL", api_key="test-key")
+
+
+def test_apply_market_quotes_uses_usd_and_excludes_other_currencies():
+    holdings = [{
+        "symbol": "AAPL",
+        "current_quantity": Decimal("2"),
+        "remaining_cost_basis": Decimal("200"),
+        "realized_profit_loss": Decimal("0"),
+        "market_value": Decimal("180"),
+        "unrealized_profit_loss": Decimal("-20"),
+        "return_percentage": Decimal("-10"),
+        "price_status": "available",
+        "price_date": date(2026, 11, 27),
+    }]
+
+    usd = apply_market_quotes(holdings, {
+        "AAPL": {
+            "status": "available",
+            "price": 125,
+            "currency": "USD",
+            "datetime": "2026-11-28",
+        }
+    })
+    assert usd[0]["market_value"] == Decimal("250")
+    assert usd[0]["unrealized_profit_loss"] == Decimal("50")
+    assert usd[0]["price_source"] == "provider"
+
+    inr = apply_market_quotes(holdings, {
+        "AAPL": {
+            "status": "available",
+            "price": 125,
+            "currency": "INR",
+            "datetime": "2026-11-28",
+        }
+    })
+    assert inr[0]["market_value"] is None
+    assert inr[0]["price_status"] == "unsupported_currency"
+    assert holdings[0]["market_value"] == Decimal("180")
 
 
 def test_sma20_requires_twenty_valid_observations():
@@ -387,10 +696,16 @@ def test_remove_watchlist_does_not_remove_another_users_entry():
 
 def test_create_stock_uses_actual_stock_columns():
     connection = Mock()
+    connection.cursor.return_value.fetchone.return_value = None
 
     assert create_stock(connection, "AAPL", "Apple Inc.", "NASDAQ")
 
-    query, parameters = connection.cursor.return_value.execute.call_args.args
+    select_query, select_parameters = (
+        connection.cursor.return_value.execute.call_args_list[0].args
+    )
+    query, parameters = connection.cursor.return_value.execute.call_args_list[1].args
+    assert "SELECT stock_id FROM stocks WHERE symbol = %s" in select_query
+    assert select_parameters == ("AAPL",)
     assert "INSERT INTO stocks (symbol, company_name, exchange_name)" in query
     assert parameters == ("AAPL", "Apple Inc.", "NASDAQ")
     connection.commit.assert_called_once()
@@ -398,11 +713,26 @@ def test_create_stock_uses_actual_stock_columns():
 
 def test_create_stock_normalizes_symbol_whitespace():
     connection = Mock()
+    connection.cursor.return_value.fetchone.return_value = None
 
     assert create_stock(connection, " reliance.nse ", "Reliance Industries", "NSE")
 
-    parameters = connection.cursor.return_value.execute.call_args.args[1]
+    parameters = connection.cursor.return_value.execute.call_args_list[1].args[1]
     assert parameters == ("RELIANCE.NSE", "Reliance Industries", "NSE")
+
+
+def test_create_stock_checks_duplicate_before_insert():
+    connection = Mock()
+    connection.cursor.return_value.fetchone.return_value = {"stock_id": 7}
+
+    assert not create_stock(connection, "AAPL", "Apple Inc.", "NASDAQ")
+
+    connection.cursor.return_value.execute.assert_called_once_with(
+        "SELECT stock_id FROM stocks WHERE symbol = %s",
+        ("AAPL",),
+    )
+    connection.commit.assert_not_called()
+    connection.rollback.assert_not_called()
 
 
 def test_full_sell_removes_holding_and_records_realized_profit():

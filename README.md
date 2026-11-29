@@ -6,11 +6,13 @@ A college mini project using Flask, MySQL, HTML, CSS, Bootstrap, and JavaScript.
 
 - Secure registration, login, session authentication, and logout
 - Stock Explorer with validated stock creation
+- Twelve Data symbol search, provider quotes, and historical OHLCV retrieval
 - User-scoped watchlists
 - Buy and sell transactions with weighted-average cost basis
 - Oversell protection and transaction rollback
 - Holdings, realized P/L, and historical-price-based unrealized P/L
 - Historical OHLCV price browsing with date filters
+- Per-security indexed historical-price graph on Analytics
 - CSV historical-price import with validation and atomic writes
 - SMA20/SMA50 historical indicators and portfolio analytics
 - Royal midnight navy, champagne-gold, and warm ivory responsive UI
@@ -54,9 +56,14 @@ DB_NAME=stock_portfolio
 SECRET_KEY=use-a-long-random-secret
 FLASK_DEBUG=0
 SESSION_COOKIE_SECURE=0
+TWELVE_DATA_API_KEY=your_twelve_data_api_key
 ```
 
 Never commit `.env`. It is excluded by `.gitignore`.
+The Twelve Data key is used only by the Flask backend; do not put it in browser
+JavaScript or templates. Provider data is subject to your account's permissions
+and usage limits. Search results are verified with Twelve Data before a stock is
+saved, and duplicate symbols are not inserted.
 
 Use `SESSION_COOKIE_SECURE=1` when serving the application over HTTPS. Keep
 `FLASK_DEBUG=0` outside local development; the application defaults to debug
@@ -134,8 +141,13 @@ rejects malformed rows, invalid stock IDs, duplicate rows, and existing
 
 SMA20 and SMA50 are calculated only when enough valid observations exist. They
 describe historical prices and are not predictions. Current portfolio value and
-unrealized P/L remain unavailable until reliable historical closing prices exist
-for every held position; purchase prices are never treated as market prices.
+unrealized P/L use available USD provider quotes, with reliable stored closing
+prices as a fallback; purchase prices are never treated as market prices.
+Quotes in other
+currencies remain visible on the watchlist but are excluded from USD portfolio
+totals because the existing schema does not record currency. Historical chart
+values are shown in provider/CSV units because `historical_prices` has no currency
+column. Provider failures show unavailable-data messages; no prices are fabricated.
 
 ## Run tests
 
@@ -157,7 +169,12 @@ python -m py_compile app.py services\analytics_service.py services\database.py s
 2. Add a stock from **Stocks**.
 3. Add a buy transaction and verify it appears in history and holdings.
 4. Sell part of the holding; attempt to oversell and confirm it is rejected.
-5. Add historical-price CSV rows and open **History**.
-6. Apply a date filter and confirm the chart uses only recorded rows.
-7. Open **Analytics** and confirm unavailable prices are shown as unavailable.
-8. Log out and confirm private URLs redirect to `/login`.
+5. On **History**, select a stock and choose **Fetch provider history**, or import
+   real observations from CSV. Without date filters, the provider request is
+   limited to the latest 365 daily observations for that selected stock. No
+   history is fetched or invented automatically.
+6. Apply a date filter and confirm the graph and table use only stored rows.
+7. Open **Analytics**; its indexed price graph appears when a held security has
+   at least two valid historical closes. Otherwise, follow its History link.
+8. Confirm unavailable prices remain unavailable when provider data cannot be retrieved.
+9. Log out and confirm private URLs redirect to `/login`.

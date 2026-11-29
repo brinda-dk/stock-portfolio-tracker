@@ -1,6 +1,7 @@
 import os
 import hmac
 import secrets
+import traceback
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 from functools import wraps
@@ -38,6 +39,22 @@ def create_app() -> Flask:
         SESSION_COOKIE_HTTPONLY=True,
         SESSION_COOKIE_SAMESITE="Lax",
     )
+
+    def log_history_database_error(stage: str) -> None:
+        details = traceback.format_exc()
+        for config_key in (
+            "DB_USER",
+            "DB_PASSWORD",
+            "TWELVE_DATA_API_KEY",
+        ):
+            secret = app.config.get(config_key)
+            if secret:
+                details = details.replace(str(secret), "[REDACTED]")
+        app.logger.error(
+            "Historical data database failure during %s:\n%s",
+            stage,
+            details,
+        )
 
     @app.context_processor
     def csrf_context():
@@ -90,6 +107,50 @@ def create_app() -> Flask:
             return view(*args, **kwargs)
 
         return wrapped_view
+
+    def apply_live_market_quotes(holdings):
+        if not holdings:
+            return holdings, None
+
+        from services.analytics_service import apply_market_quotes
+        from services.market_data_service import (
+            MarketDataError,
+            get_twelve_data_quotes,
+        )
+
+        try:
+            quotes = get_twelve_data_quotes(
+                [holding["symbol"] for holding in holdings],
+                api_key=app.config["TWELVE_DATA_API_KEY"],
+            )
+        except (MarketDataError, OSError, TimeoutError, TypeError, ValueError):
+            app.logger.warning("Portfolio market-data request failed safely")
+            return holdings, (
+                "Live market data is temporarily unavailable; reliable stored "
+                "closing prices are shown where available."
+            )
+
+        unsupported_currency = any(
+            quote.get("status") == "available"
+            and str(quote.get("currency") or "").strip().upper() != "USD"
+            for quote in quotes.values()
+        )
+        unavailable_quote = any(
+            quotes.get(holding["symbol"], {}).get("status") != "available"
+            for holding in holdings
+        )
+        message = None
+        if unsupported_currency:
+            message = (
+                "Non-USD provider quotes are not included in USD portfolio totals. "
+                "Those holdings are marked unavailable until currency-aware valuation is supported."
+            )
+        elif unavailable_quote:
+            message = (
+                "Live market data is unavailable for one or more holdings; reliable "
+                "stored closing prices are shown where available."
+            )
+        return apply_market_quotes(holdings, quotes), message
 
     @app.get("/")
     def home():
@@ -184,6 +245,7 @@ def create_app() -> Flask:
             )
         finally:
             connection.close()
+        holdings, market_data_message = apply_live_market_quotes(holdings)
         analytics = portfolio_analytics(holdings)
         risk = calculate_portfolio_risk(
             holdings,
@@ -203,6 +265,7 @@ def create_app() -> Flask:
             realized=analytics["realized"],
             analytics=analytics,
             risk=risk,
+            market_data_message=market_data_message,
         )
 
     @app.route("/historical-prices", methods=["GET", "POST"])
@@ -246,8 +309,11 @@ def create_app() -> Flask:
             elif error:
                 flash(error, "danger")
             else:
-                connection = get_db_connection()
+                connection = None
+                database_stage = "opening the fetch connection"
                 try:
+                    connection = get_db_connection()
+                    database_stage = "reading the selected stock"
                     stocks_for_fetch = list_stocks(connection)
                     selected = next(
                         (
@@ -256,15 +322,18 @@ def create_app() -> Flask:
                         ),
                         None,
                     )
+                    connection.commit()
                     if selected is None:
                         flash("That stock does not exist.", "danger")
                     else:
+                        database_stage = "fetching provider history"
                         provider_rows = get_twelve_data_time_series(
                             selected["symbol"],
                             start_date=start_date,
                             end_date=end_date,
                             api_key=app.config["TWELVE_DATA_API_KEY"],
                         )
+                        database_stage = "saving provider history"
                         saved = upsert_historical_prices(
                             connection,
                             int(selected_stock),
@@ -276,11 +345,23 @@ def create_app() -> Flask:
                                 "success",
                             )
                         else:
-                            flash("The provider returned no historical observations.", "warning")
+                            flash(
+                                "No new historical observations were saved; existing "
+                                "stock/date records are preserved.",
+                                "warning",
+                            )
                 except (ValueError, MarketDataError) as exc:
                     flash(str(exc), "danger")
+                except (Error, RuntimeError):
+                    log_history_database_error(database_stage)
+                    flash(
+                        "Historical prices could not be saved to MySQL. "
+                        "Check the Flask terminal for diagnostic details.",
+                        "danger",
+                    )
                 finally:
-                    connection.close()
+                    if connection is not None:
+                        connection.close()
         elif request.method == "POST":
             upload = request.files.get("price_file")
             if upload is None or not upload.filename.lower().endswith(".csv"):
@@ -296,19 +377,33 @@ def create_app() -> Flask:
                 finally:
                     connection.close()
 
-        connection = get_db_connection()
+        stocks = []
+        prices = []
+        connection = None
+        database_stage = "opening the history display connection"
         try:
+            connection = get_db_connection()
+            database_stage = "loading the stock list"
             stocks = list_stocks(connection)
-            prices = []
+            connection.commit()
             if error is None and selected_stock.isdigit():
+                database_stage = "loading saved historical prices"
                 prices = list_historical_prices(
                     connection,
                     int(selected_stock),
                     start_date,
                     end_date,
                 )
+        except (Error, RuntimeError):
+            log_history_database_error(database_stage)
+            flash(
+                "Historical prices could not be loaded from MySQL. "
+                "Check the Flask terminal for diagnostic details.",
+                "danger",
+            )
         finally:
-            connection.close()
+            if connection is not None:
+                connection.close()
         if error:
             flash(error, "danger")
         chart_data = prepare_chart_data(prices)
@@ -330,6 +425,7 @@ def create_app() -> Flask:
         from services.analytics_service import (
             calculate_portfolio_risk,
             list_historical_closes,
+            prepare_analytics_chart_data,
             portfolio_analytics,
         )
         from services.database import get_db_connection
@@ -344,6 +440,11 @@ def create_app() -> Flask:
             )
         finally:
             connection.close()
+        holdings, market_data_message = apply_live_market_quotes(holdings)
+        analytics_chart_data = prepare_analytics_chart_data(
+            holdings,
+            historical_by_stock,
+        )
         risk = calculate_portfolio_risk(
             holdings,
             concentration_threshold=os.getenv("RISK_CONCENTRATION_THRESHOLD", "30"),
@@ -357,6 +458,8 @@ def create_app() -> Flask:
             analytics=portfolio_analytics(holdings),
             holdings=holdings,
             risk=risk,
+            market_data_message=market_data_message,
+            analytics_chart_data=analytics_chart_data,
         )
 
     @app.route("/transactions", methods=["GET", "POST"])

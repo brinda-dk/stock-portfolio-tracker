@@ -1,7 +1,7 @@
 from unittest.mock import Mock, patch
 
 from app import create_app as build_app
-from mysql.connector import IntegrityError
+from mysql.connector import IntegrityError, ProgrammingError
 from services.user_service import hash_user_password
 from services.market_data_service import MarketDataError
 
@@ -44,6 +44,286 @@ def test_history_and_analytics_require_login():
 
     assert client.get("/historical-prices").headers["Location"].endswith("/login")
     assert client.get("/analytics").headers["Location"].endswith("/login")
+
+
+def test_history_page_renders_saved_rows_and_chart_payload():
+    from datetime import date
+    from decimal import Decimal
+
+    app = create_app()
+    connection = Mock()
+    stocks = [{
+        "stock_id": 7,
+        "symbol": "AAPL",
+        "company_name": "Apple Inc.",
+        "exchange_name": "NASDAQ",
+    }]
+    prices = [
+        {
+            "price_id": 1,
+            "stock_id": 7,
+            "symbol": "AAPL",
+            "company_name": "Apple Inc.",
+            "price_date": date(2026, 1, 1),
+            "open_price": Decimal("10"),
+            "high_price": Decimal("12"),
+            "low_price": Decimal("9"),
+            "close_price": Decimal("11"),
+            "volume": 1000,
+        },
+        {
+            "price_id": 2,
+            "stock_id": 7,
+            "symbol": "AAPL",
+            "company_name": "Apple Inc.",
+            "price_date": date(2026, 1, 2),
+            "open_price": Decimal("11"),
+            "high_price": Decimal("13"),
+            "low_price": Decimal("10"),
+            "close_price": Decimal("12"),
+            "volume": 1100,
+        },
+    ]
+
+    with (
+        patch("services.database.get_db_connection", return_value=connection),
+        patch("services.transaction_service.list_stocks", return_value=stocks),
+        patch("services.analytics_service.list_historical_prices", return_value=prices),
+    ):
+        response = client_session(app, user_id=12).get(
+            "/historical-prices?stock_id=7"
+        )
+
+    assert response.status_code == 200
+    assert b"id=\"history-chart\"" in response.data
+    assert b"id=\"history-chart-data\"" in response.data
+    assert b"2026-01-01" in response.data
+    assert b"2026-01-02" in response.data
+    assert response.data.index(b"chart.umd.min.js") < response.data.index(b"new Chart")
+
+
+def test_history_page_explains_empty_history_and_how_to_fetch_it():
+    app = create_app()
+    stocks = [{
+        "stock_id": 7,
+        "symbol": "AAPL",
+        "company_name": "Apple Inc.",
+        "exchange_name": "NASDAQ",
+    }]
+
+    with (
+        patch("services.database.get_db_connection", return_value=Mock()),
+        patch("services.transaction_service.list_stocks", return_value=stocks),
+        patch("services.analytics_service.list_historical_prices", return_value=[]),
+    ):
+        response = client_session(app, user_id=12).get(
+            "/historical-prices?stock_id=7"
+        )
+
+    assert response.status_code == 200
+    assert b"No historical prices found" in response.data
+    assert b"Fetch provider history" in response.data
+    assert b"id=\"history-chart\"" not in response.data
+
+
+def test_history_fetch_saves_provider_rows_and_renders_chart():
+    app = create_app()
+    app.config["TWELVE_DATA_API_KEY"] = "test-key"
+    connection = Mock()
+    stocks = [{
+        "stock_id": 7,
+        "symbol": "AAPL",
+        "company_name": "Apple Inc.",
+        "exchange_name": "NASDAQ",
+    }]
+    provider_rows = [{
+        "price_date": "2026-01-01",
+        "open_price": "10",
+        "high_price": "12",
+        "low_price": "9",
+        "close_price": "11",
+        "volume": 1000,
+    }]
+    transaction = {"active": False}
+
+    def list_stocks_after_read(connection_arg):
+        transaction["active"] = True
+        return stocks
+
+    def commit_read_transaction():
+        transaction["active"] = False
+
+    def fetch_after_read_transaction(*args, **kwargs):
+        assert transaction["active"] is False
+        return provider_rows
+
+    with (
+        patch("services.database.get_db_connection", return_value=connection),
+        patch(
+            "services.transaction_service.list_stocks",
+            side_effect=list_stocks_after_read,
+        ),
+        patch(
+            "services.market_data_service.get_twelve_data_time_series",
+            side_effect=fetch_after_read_transaction,
+        ) as fetch_history,
+        patch(
+            "services.analytics_service.upsert_historical_prices",
+            return_value=1,
+        ) as save_history,
+        patch("services.analytics_service.list_historical_prices", return_value=[]),
+    ):
+        connection.commit.side_effect = commit_read_transaction
+        response = client_session(app, user_id=12).post(
+            "/historical-prices",
+            data={"fetch_history": "1", "stock_id": "7"},
+        )
+
+    assert response.status_code == 200
+    assert b"Fetched and saved 1 historical observation" in response.data
+    fetch_history.assert_called_once_with(
+        "AAPL",
+        start_date=None,
+        end_date=None,
+        api_key="test-key",
+    )
+    save_history.assert_called_once_with(connection, 7, provider_rows)
+    assert connection.commit.call_count >= 1
+
+
+def test_history_fetch_logs_database_failure_with_redacted_traceback(caplog):
+    app = create_app()
+    app.config["TWELVE_DATA_API_KEY"] = "test-api-secret"
+    app.config["DB_USER"] = "test-db-user"
+    app.config["DB_PASSWORD"] = "test-db-password"
+    connection = Mock()
+    stocks = [{
+        "stock_id": 8,
+        "symbol": "TSLA",
+        "company_name": "Tesla, Inc.",
+        "exchange_name": "NASDAQ",
+    }]
+    provider_rows = [{
+        "price_date": "2026-01-01",
+        "open_price": "10",
+        "high_price": "12",
+        "low_price": "9",
+        "close_price": "11",
+        "volume": 1000,
+    }]
+    database_error = ProgrammingError(
+        "Transaction already in progress: test-db-user "
+        "test-db-password test-api-secret"
+    )
+
+    with (
+        patch("services.database.get_db_connection", return_value=connection),
+        patch("services.transaction_service.list_stocks", return_value=stocks),
+        patch(
+            "services.market_data_service.get_twelve_data_time_series",
+            return_value=provider_rows,
+        ),
+        patch(
+            "services.analytics_service.upsert_historical_prices",
+            side_effect=database_error,
+        ),
+        patch("services.analytics_service.list_historical_prices", return_value=[]),
+    ):
+        response = client_session(app, user_id=12).post(
+            "/historical-prices",
+            data={"fetch_history": "1", "stock_id": "8"},
+        )
+
+    assert response.status_code == 200
+    assert b"could not be saved to MySQL" in response.data
+    assert "saving provider history" in caplog.text
+    assert "ProgrammingError: Transaction already in progress" in caplog.text
+    assert "Traceback (most recent call last)" in caplog.text
+    assert "test-db-user" not in caplog.text
+    assert "test-db-password" not in caplog.text
+    assert "test-api-secret" not in caplog.text
+
+
+def test_history_fetch_provider_error_keeps_page_available_with_feedback():
+    app = create_app()
+    stocks = [{
+        "stock_id": 7,
+        "symbol": "AAPL",
+        "company_name": "Apple Inc.",
+        "exchange_name": "NASDAQ",
+    }]
+
+    with (
+        patch("services.database.get_db_connection", return_value=Mock()),
+        patch("services.transaction_service.list_stocks", return_value=stocks),
+        patch(
+            "services.market_data_service.get_twelve_data_time_series",
+            side_effect=MarketDataError("Provider history is unavailable."),
+        ),
+        patch("services.analytics_service.list_historical_prices", return_value=[]),
+    ):
+        response = client_session(app, user_id=12).post(
+            "/historical-prices",
+            data={"fetch_history": "1", "stock_id": "7"},
+        )
+
+    assert response.status_code == 200
+    assert b"Provider history is unavailable." in response.data
+    assert b"No historical prices found" in response.data
+    assert b"id=\"history-chart\"" not in response.data
+
+
+def test_analytics_page_renders_chart_for_sufficient_history():
+    from datetime import date
+    from decimal import Decimal
+
+    app = create_app()
+    holding = {
+        "stock_id": 7,
+        "symbol": "AAPL",
+        "company_name": "Apple Inc.",
+        "current_quantity": Decimal("2"),
+        "remaining_cost_basis": Decimal("200"),
+        "realized_profit_loss": Decimal("0"),
+        "market_value": None,
+        "price_status": "missing",
+        "price_date": None,
+    }
+    history = {
+        7: [
+            {"price_date": date(2026, 1, 1), "close_price": Decimal("10")},
+            {"price_date": date(2026, 1, 2), "close_price": Decimal("12")},
+        ]
+    }
+
+    with (
+        patch("services.database.get_db_connection", return_value=Mock()),
+        patch("services.transaction_service.get_holdings", return_value=[holding]),
+        patch("services.analytics_service.list_historical_closes", return_value=history),
+        patch("services.market_data_service.get_twelve_data_quotes", return_value={}),
+    ):
+        response = client_session(app, user_id=12).get("/analytics")
+
+    assert response.status_code == 200
+    assert b"id=\"analytics-chart\"" in response.data
+    assert b"2026-01-01" in response.data
+    assert b"200.0" in response.data
+    assert response.data.index(b"chart.umd.min.js") < response.data.index(b"new Chart")
+
+
+def test_analytics_page_explains_when_history_is_not_enough_to_plot():
+    app = create_app()
+
+    with (
+        patch("services.database.get_db_connection", return_value=Mock()),
+        patch("services.transaction_service.get_holdings", return_value=[]),
+        patch("services.analytics_service.list_historical_closes", return_value={}),
+    ):
+        response = client_session(app, user_id=12).get("/analytics")
+
+    assert response.status_code == 200
+    assert b"There is not enough stored history to draw a line" in response.data
+    assert b"id=\"analytics-chart\"" not in response.data
 
 
 def test_registration_hashes_password_and_redirects_to_login():
@@ -344,6 +624,29 @@ def test_empty_watchlist_renders_clear_empty_state():
     assert b"Your watchlist is quiet" in response.data
 
 
+def test_watchlist_filter_with_no_matches_renders_empty_filter_state():
+    app = create_app()
+    connection = Mock()
+    connection.cursor.return_value.fetchall.return_value = [{
+        "watchlist_id": 1,
+        "added_at": None,
+        "stock_id": 7,
+        "symbol": "AAPL",
+        "company_name": "Apple Inc.",
+        "exchange_name": "NASDAQ",
+    }]
+
+    with (
+        patch("services.database.get_db_connection", return_value=connection),
+        patch("services.market_data_service.get_twelve_data_quotes", return_value={}),
+    ):
+        response = client_session(app, user_id=12).get("/watchlist?q=not-found")
+
+    assert response.status_code == 200
+    assert b"No watchlist matches" in response.data
+    assert b"Your watchlist is quiet" not in response.data
+
+
 def test_watchlist_database_failure_renders_safe_unavailable_state():
     app = create_app()
 
@@ -432,6 +735,94 @@ def test_watchlist_filter_and_sort_are_scoped_and_render_quotes():
     assert b"225.10" in response.data
     assert b"+1.25" in response.data
     assert b"MSFT" not in response.data
+
+
+def test_dashboard_uses_live_usd_quote_and_excludes_non_usd_from_totals():
+    from datetime import date
+    from decimal import Decimal
+
+    app = create_app()
+    holding = {
+        "stock_id": 7,
+        "symbol": "AAPL",
+        "company_name": "Apple Inc.",
+        "current_quantity": Decimal("2"),
+        "average_cost": Decimal("100"),
+        "remaining_cost_basis": Decimal("200"),
+        "current_price": Decimal("90"),
+        "price_date": date(2026, 11, 27),
+        "price_status": "available",
+        "market_value": Decimal("180"),
+        "unrealized_profit_loss": Decimal("-20"),
+        "realized_profit_loss": Decimal("0"),
+        "total_profit_loss": Decimal("-20"),
+        "return_percentage": Decimal("-10"),
+    }
+
+    with (
+        patch("services.database.get_db_connection", return_value=Mock()),
+        patch("services.transaction_service.get_holdings", return_value=[holding]),
+        patch("services.analytics_service.list_historical_closes", return_value={}),
+        patch(
+            "services.market_data_service.get_twelve_data_quotes",
+            return_value={
+                "AAPL": {
+                    "status": "available",
+                    "price": 125,
+                    "currency": "USD",
+                    "datetime": "2026-11-28",
+                }
+            },
+        ),
+    ):
+        response = client_session(app, user_id=12).get("/dashboard")
+
+    assert response.status_code == 200
+    assert b"$250.00" in response.data
+    assert b"Latest provider quote" in response.data
+
+
+def test_dashboard_shows_unavailable_market_data_without_crashing():
+    from datetime import date
+    from decimal import Decimal
+
+    app = create_app()
+    holding = {
+        "stock_id": 7,
+        "symbol": "AAPL",
+        "company_name": "Apple Inc.",
+        "current_quantity": Decimal("2"),
+        "average_cost": Decimal("100"),
+        "remaining_cost_basis": Decimal("200"),
+        "current_price": Decimal("90"),
+        "price_date": date(2026, 11, 27),
+        "price_status": "available",
+        "market_value": Decimal("180"),
+        "unrealized_profit_loss": Decimal("-20"),
+        "realized_profit_loss": Decimal("0"),
+        "total_profit_loss": Decimal("-20"),
+        "return_percentage": Decimal("-10"),
+    }
+
+    with (
+        patch("services.database.get_db_connection", return_value=Mock()),
+        patch("services.transaction_service.get_holdings", return_value=[holding]),
+        patch("services.analytics_service.list_historical_closes", return_value={}),
+        patch(
+            "services.market_data_service.get_twelve_data_quotes",
+            return_value={
+                "AAPL": {
+                    "status": "unavailable",
+                    "message": "Provider unavailable",
+                }
+            },
+        ),
+    ):
+        response = client_session(app, user_id=12).get("/dashboard")
+
+    assert response.status_code == 200
+    assert b"Live market data is unavailable" in response.data
+    assert b"$180.00" in response.data
 
 
 def test_transactions_route_requires_login():

@@ -34,8 +34,9 @@
                 <input type="hidden" name="end_date" value="{{ end_date }}">
                 <button class="filter-button" type="submit">Fetch provider history</button>
             </form>
+            <p class="form-note">With no date range selected, this requests up to 365 actual daily observations for this stock only. Set dates above to limit the requested range.</p>
             {% endif %}
-            <p class="form-note">SMA20 and SMA50 are historical indicators calculated from actual closing prices; they are not predictions.</p>
+            <p class="form-note">SMA20 and SMA50 use actual closing prices; they are not predictions. The current schema does not store price currency, so values are shown in provider/CSV units.</p>
         </section>
         <section class="panel-card csv-import-card">
             <details>
@@ -51,19 +52,26 @@
         {% if prices %}
             <section class="panel-card chart-panel">
                 <div class="panel-heading"><div><p class="eyebrow">CLOSING PRICE</p><h2>Historical trend</h2></div><span class="panel-period">{{ prices|length }} observations</span></div>
-                <p class="form-note">Historical daily closes only — not live or delayed quotes. Source: stored CSV/provider record or MySQL historical table. Oldest–latest dates are shown below.</p>
+                <p class="form-note">Historical daily closes only — not live or delayed quotes. Currency is not stored; chart values use the provider/CSV units.</p>
+                {% if not sma20 or not sma50 %}
+                    <p class="form-note">
+                        {% if not sma20 %}SMA20 needs at least 20 valid closing prices.{% endif %}
+                        {% if not sma50 %}SMA50 needs at least 50 valid closing prices.{% endif %}
+                    </p>
+                {% endif %}
                 <canvas id="history-chart" aria-label="Historical closing price chart"></canvas>
+                <p id="history-chart-unavailable" class="alert alert-warning mt-3" role="status" hidden>The chart library could not be loaded. The historical observations are still available in the table below.</p>
             </section>
             <section class="panel-card history-panel">
                 <div class="panel-heading"><div><p class="eyebrow">OBSERVATIONS</p><h2>Price history</h2></div></div>
                 <div class="watchlist-table-wrap">
                     <table class="watchlist-table"><thead><tr><th>Date</th><th>Close</th><th>Open</th><th>High</th><th>Low</th><th>Volume</th></tr></thead><tbody>
-                    {% for price in prices %}<tr><td>{{ price.price_date.strftime("%d %b %Y") }}</td><td>${{ "{:,.2f}".format(price.close_price) }}</td><td>${{ "{:,.2f}".format(price.open_price) }}</td><td>${{ "{:,.2f}".format(price.high_price) }}</td><td>${{ "{:,.2f}".format(price.low_price) }}</td><td>{{ "{:,}".format(price.volume) }}</td></tr>{% endfor %}
+                    {% for price in prices %}<tr><td>{{ price.price_date.strftime("%d %b %Y") }}</td><td>{{ "{:,.2f}".format(price.close_price) }}</td><td>{{ "{:,.2f}".format(price.open_price) }}</td><td>{{ "{:,.2f}".format(price.high_price) }}</td><td>{{ "{:,.2f}".format(price.low_price) }}</td><td>{{ "{:,}".format(price.volume) }}</td></tr>{% endfor %}
                     </tbody></table>
                 </div>
             </section>
         {% elif selected_stock %}
-            <div class="empty-result panel-card"><span class="empty-icon">◇</span><h2>No historical prices found</h2><p>There are no recorded price observations for this stock and date range.</p></div>
+            <div class="empty-result panel-card"><span class="empty-icon">◇</span><h2>No historical prices found</h2><p>No saved observations match this stock and date range. Use <strong>Fetch provider history</strong> above to request real prices from Twelve Data, or import historical observations from CSV. No prices are generated when provider data is unavailable.</p></div>
         {% else %}
             <div class="empty-result panel-card"><span class="empty-icon">⌕</span><h2>Select a stock</h2><p>Choose a stock above to view recorded historical prices.</p></div>
         {% endif %}
@@ -74,7 +82,12 @@
 <script id="history-chart-data" type="application/json">{{ chart_data|tojson }}</script>
 <script>
 const historyData = JSON.parse(document.getElementById("history-chart-data").textContent);
-new Chart(document.getElementById("history-chart"), {
+const historyCanvas = document.getElementById("history-chart");
+if (typeof Chart === "undefined") {
+    historyCanvas.hidden = true;
+    document.getElementById("history-chart-unavailable").hidden = false;
+} else {
+new Chart(historyCanvas, {
     type: "line",
     data: { labels: historyData.labels, datasets: [
         { label: "Close", data: historyData.close, borderColor: "#8f6e32", backgroundColor: "rgba(212,175,112,.12)", pointRadius: 2, tension: .25 },
@@ -89,15 +102,16 @@ new Chart(document.getElementById("history-chart"), {
             legend: { labels: { color: "#394354", usePointStyle: true } },
             tooltip: { callbacks: {
                 title: (items) => items.length ? new Date(items[0].label + "T00:00:00").toLocaleDateString() : "",
-                label: (item) => `${item.dataset.label}: ${item.raw == null ? "Unavailable" : item.raw.toLocaleString(undefined, { style: "currency", currency: "USD" })}`
+                label: (item) => `${item.dataset.label}: ${item.raw == null ? "Unavailable" : item.raw.toLocaleString()}`
             } }
         },
         scales: {
-            y: { title: { display: true, text: "Historical price" }, ticks: { callback: (value) => Number(value).toLocaleString(undefined, { style: "currency", currency: "USD" }) } },
+            y: { title: { display: true, text: "Price (provider/CSV units)" }, ticks: { callback: (value) => Number(value).toLocaleString() } },
             x: { title: { display: true, text: "Date" }, ticks: { maxRotation: 45, minRotation: 30, maxTicksLimit: 12 } }
         }
     }
 });
+}
 </script>
 {% endif %}
 {% endblock %}

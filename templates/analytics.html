@@ -6,9 +6,61 @@
 <main class="dashboard-shell">
     <div class="container">
         <div class="page-header"><div><p class="eyebrow">PORTFOLIO INTELLIGENCE</p><h1>Measured <em>insight.</em></h1><p class="dashboard-subtitle">A summary built from your saved transactions and recorded market prices.</p></div><a class="quiet-action" href="{{ url_for('historical_prices') }}">View price history <span>→</span></a></div>
+        {% if market_data_message %}<div class="alert alert-warning" role="alert">{{ market_data_message }}</div>{% endif %}
+        {% if analytics_chart_data.datasets %}
+            <section class="panel-card chart-panel" aria-labelledby="analytics-chart-heading">
+                <div class="panel-heading"><div><p class="eyebrow">HISTORICAL PERFORMANCE</p><h2 id="analytics-chart-heading">Price index</h2></div><span class="panel-period">{{ analytics_chart_data.datasets|length }} securities</span></div>
+                <p class="form-note">Each line uses stored closing prices and is indexed to its first observation (100) so different price levels can be compared. This is historical performance, not portfolio value or a forecast.</p>
+                <canvas id="analytics-chart" aria-label="Indexed historical closing prices for current holdings"></canvas>
+                <p id="analytics-chart-unavailable" class="alert alert-warning mt-3" role="status" hidden>The chart library could not be loaded. Risk and portfolio metrics remain available.</p>
+            </section>
+            <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+            <script id="analytics-chart-data" type="application/json">{{ analytics_chart_data|tojson }}</script>
+            <script>
+            const analyticsData = JSON.parse(document.getElementById("analytics-chart-data").textContent);
+            const analyticsCanvas = document.getElementById("analytics-chart");
+            if (typeof Chart === "undefined") {
+                analyticsCanvas.hidden = true;
+                document.getElementById("analytics-chart-unavailable").hidden = false;
+            } else {
+                const analyticsColors = ["#8f6e32", "#0b1220", "#929bae", "#52716a", "#9a5d58"];
+                new Chart(analyticsCanvas, {
+                    type: "line",
+                    data: {
+                        labels: analyticsData.labels,
+                        datasets: analyticsData.datasets.map((dataset, index) => ({
+                            ...dataset,
+                            borderColor: analyticsColors[index % analyticsColors.length],
+                            pointRadius: 0,
+                            spanGaps: true,
+                            tension: 0.2
+                        }))
+                    },
+                    options: {
+                        responsive: true,
+                        maintainAspectRatio: false,
+                        interaction: { mode: "index", intersect: false },
+                        plugins: {
+                            legend: { labels: { color: "#394354", usePointStyle: true } }
+                        },
+                        scales: {
+                            y: { title: { display: true, text: "Indexed close (first observation = 100)" } },
+                            x: { title: { display: true, text: "Date" }, ticks: { maxRotation: 45, minRotation: 30, maxTicksLimit: 12 } }
+                        }
+                    }
+                });
+            }
+            </script>
+        {% else %}
+            <section class="panel-card chart-panel" aria-labelledby="analytics-chart-heading">
+                <div class="panel-heading"><div><p class="eyebrow">HISTORICAL PERFORMANCE</p><h2 id="analytics-chart-heading">Price index</h2></div></div>
+                <p class="form-note">There is not enough stored history to draw a line. Fetch provider history or import real observations on the History page; each security needs at least two valid closing prices.</p>
+                <a class="quiet-action" href="{{ url_for('historical_prices') }}">Open price history <span>→</span></a>
+            </section>
+        {% endif %}
         <section class="metric-grid analytics-metrics">
             <div class="metric-card"><span class="metric-label">Total invested</span><strong>${{ "{:,.2f}".format(analytics.total_invested) }}</strong><small>Remaining cost basis</small></div>
-            <div class="metric-card"><span class="metric-label">Current value</span><strong>{{ "${:,.2f}".format(analytics.current_value) if analytics.current_value is not none else "—" }}</strong><small>{{ "Recorded closing prices" if analytics.current_value is not none else "Price unavailable" }}</small></div>
+            <div class="metric-card"><span class="metric-label">Current value</span><strong>{{ "${:,.2f}".format(analytics.current_value) if analytics.current_value is not none else "—" }}</strong><small>{{ "Latest available USD prices" if analytics.current_value is not none else "Price unavailable" }}</small></div>
             <div class="metric-card"><span class="metric-label">Unrealized P/L</span><strong>{{ "${:,.2f}".format(analytics.unrealized) if analytics.unrealized is not none else "—" }}</strong><small>Open positions only</small></div>
             <div class="metric-card"><span class="metric-label">Realized P/L</span><strong>${{ "{:,.2f}".format(analytics.realized) }}</strong><small>Completed sales</small></div>
             <div class="metric-card"><span class="metric-label">Total P/L</span><strong>{{ "${:,.2f}".format(analytics.total_profit_loss) if analytics.total_profit_loss is not none else "—" }}</strong><small>Realized plus open unrealized P/L</small></div>
