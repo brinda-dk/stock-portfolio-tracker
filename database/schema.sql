@@ -26,7 +26,7 @@ CREATE TABLE IF NOT EXISTS transactions (
     price_per_share DECIMAL(18, 6) NOT NULL,
     transaction_date DATE NOT NULL,
     CONSTRAINT chk_transactions_quantity CHECK (quantity > 0),
-    CONSTRAINT chk_transactions_price CHECK (price_per_share >= 0),
+    CONSTRAINT chk_transactions_price CHECK (price_per_share > 0),
     CONSTRAINT fk_transactions_user
         FOREIGN KEY (user_id) REFERENCES users (user_id) ON DELETE CASCADE,
     CONSTRAINT fk_transactions_stock

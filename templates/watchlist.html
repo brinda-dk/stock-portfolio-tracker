@@ -14,12 +14,31 @@
             <a class="quiet-action" href="{{ url_for('stock_explorer') }}">Explore stocks <span>→</span></a>
         </div>
 
+        {% if watchlist_error %}
+            <div class="alert alert-warning" role="alert">{{ watchlist_error }}</div>
+        {% endif %}
+
+        {% if entries or search_term %}
+            <section class="panel-card watchlist-controls" aria-label="Watchlist controls">
+                <form class="history-filters" method="get" action="{{ url_for('watchlist') }}">
+                    <input type="search" name="q" maxlength="100" value="{{ search_term }}" placeholder="Filter by symbol or company" aria-label="Filter watchlist">
+                    <select name="sort" aria-label="Sort watchlist">
+                        <option value="symbol" {% if sort_by == "symbol" %}selected{% endif %}>Symbol</option>
+                        <option value="price" {% if sort_by == "price" %}selected{% endif %}>Latest price</option>
+                        <option value="change" {% if sort_by == "change" %}selected{% endif %}>Percentage change</option>
+                    </select>
+                    <button class="filter-button" type="submit">Apply</button>
+                    <a class="clear-filter" href="{{ url_for('watchlist') }}">Clear</a>
+                </form>
+            </section>
+        {% endif %}
+
         {% if entries %}
             <section class="panel-card watchlist-panel">
                 <div class="watchlist-table-wrap">
                     <table class="watchlist-table">
                         <thead>
-                            <tr><th>Security</th><th>Company</th><th>Exchange</th><th>Added</th><th><span class="visually-hidden">Actions</span></th></tr>
+                            <tr><th>Security</th><th>Company</th><th>Exchange</th><th>Latest price</th><th>Daily change</th><th>Added</th><th><span class="visually-hidden">Actions</span></th></tr>
                         </thead>
                         <tbody>
                             {% for entry in entries %}
@@ -27,11 +46,38 @@
                                     <td><span class="stock-symbol">{{ entry.symbol }}</span></td>
                                     <td>{{ entry.company_name }}</td>
                                     <td><span class="exchange-tag">{{ entry.exchange_name }}</span></td>
+                                    <td>
+                                        {% if entry.quote.status == "available" %}
+                                            {% if entry.quote.currency %}{{ entry.quote.currency }} {% endif %}{{ "{:,.2f}".format(entry.quote.price) }}
+                                            {% if entry.quote.datetime %}<small>{{ entry.quote.datetime }}</small>{% endif %}
+                                        {% elif entry.quote.status == "stale" %}
+                                            <span class="quote-unavailable">Stale quote</span>
+                                            {% if entry.quote.datetime %}<small>{{ entry.quote.datetime }}</small>{% endif %}
+                                        {% else %}
+                                            <span class="quote-unavailable">{{ entry.quote.message or "Quote unavailable" }}</span>
+                                        {% endif %}
+                                    </td>
+                                    <td>
+                                        {% if entry.quote.status == "available" and entry.quote.change is not none and entry.quote.percent_change is not none %}
+                                            <span class="{{ 'change-positive' if entry.quote.change > 0 else 'change-negative' if entry.quote.change < 0 else 'change-neutral' }}">
+                                                {{ "{:+,.2f}".format(entry.quote.change) }} ({{ "{:+,.2f}".format(entry.quote.percent_change) }}%)
+                                            </span>
+                                        {% elif search_term %}
+                                            <div class="empty-result panel-card">
+                                                <span class="empty-icon">⌕</span>
+                                                <h2>No watchlist matches</h2>
+                                                <p>No saved securities match “{{ search_term }}”. Try another symbol or company name.</p>
+                                                <a class="btn-gold empty-action" href="{{ url_for('watchlist') }}">Clear filter <span>→</span></a>
+                                            </div>
+                                        {% else %}
+                                            <span class="muted-cell">Unavailable</span>
+                                        {% endif %}
+                                    </td>
                                     <td class="muted-cell">{{ entry.added_at.strftime("%d %b %Y") if entry.added_at else "—" }}</td>
                                     <td class="text-end">
                                         <form method="post" action="{{ url_for('remove_watchlist', stock_id=entry.stock_id) }}">
                                             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                                            <button class="remove-button" type="submit">Remove</button>
+                                            <button class="remove-button" type="submit" onclick="return confirm('Remove {{ entry.symbol }} from your watchlist?');">Remove</button>
                                         </form>
                                     </td>
                                 </tr>

@@ -15,18 +15,54 @@
         </div>
 
         <section class="panel-card explorer-panel">
-            <form class="search-form" method="get" action="{{ url_for('stock_explorer') }}">
+            <form class="search-form" id="provider-stock-search" method="get" action="{{ url_for('stock_explorer') }}">
                 <label for="stock-search">Search by symbol or company name</label>
                 <div class="search-row">
-                    <input id="stock-search" name="q" type="search" maxlength="100" value="{{ search_term }}" placeholder="Try AAPL or Apple">
+                    <input id="stock-search" name="q" type="search" maxlength="100" value="{{ search_term }}" placeholder="Try AAPL, RELIANCE.NSE, or Apple" autocomplete="off">
                     <button class="btn-gold" type="submit">Search <span>→</span></button>
                 </div>
             </form>
+            <div id="provider-search-status" class="provider-search-status" aria-live="polite"></div>
+        </section>
+
+        <section id="provider-search-results" aria-label="Verified market search results">
+            {% if provider_results %}
+                <div class="stock-grid">
+                    {% for stock in provider_results %}
+                        <article class="stock-card">
+                            <div class="stock-card-top">
+                                <span class="stock-symbol">{{ stock.symbol }}</span>
+                                <span class="exchange-tag">{{ stock.exchange_name }}</span>
+                            </div>
+                            <h2>{{ stock.company_name }}</h2>
+                            <div class="stock-details">
+                                <div><span>Country</span><strong>{{ stock.country or "Not available" }}</strong></div>
+                                <div><span>Currency</span><strong>{{ stock.currency or "Not available" }}</strong></div>
+                                <div><span>Type</span><strong>{{ stock.instrument_type or "Not available" }}</strong></div>
+                                <div><span>MIC</span><strong>{{ stock.mic_code or "Not available" }}</strong></div>
+                            </div>
+                            <form method="post" action="{{ url_for('add_stock') }}">
+                                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                                <input type="hidden" name="symbol" value="{{ stock.symbol }}">
+                                <input type="hidden" name="company_name" value="{{ stock.company_name }}">
+                                <input type="hidden" name="exchange_name" value="{{ stock.exchange_name }}">
+                                <button class="watch-button" type="submit">Add to stock database <span>＋</span></button>
+                            </form>
+                        </article>
+                    {% endfor %}
+                </div>
+            {% elif provider_message %}
+                <div class="empty-result panel-card">
+                    <span class="empty-icon">◇</span>
+                    <h2>Stock search</h2>
+                    <p>{{ provider_message }}</p>
+                </div>
+            {% endif %}
         </section>
 
         <details class="panel-card stock-management" id="stock-management">
-            <summary>Add a stock to your local database</summary>
-            <p class="form-note">Only add securities you intend to use in this project. Prices and market data are not created here.</p>
+            <summary>Manual stock entry</summary>
+            <p class="form-note">Manual entry is verified against Twelve Data before it is saved. It does not create prices or alter existing data.</p>
             <form class="stock-add-form" method="post" action="{{ url_for('add_stock') }}">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <input name="symbol" type="text" maxlength="20" placeholder="Symbol" required>

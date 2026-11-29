@@ -1,6 +1,8 @@
 import csv
 import io
+import math
 from datetime import date
+from collections import defaultdict
 from decimal import Decimal, InvalidOperation
 
 from mysql.connector import IntegrityError, MySQLConnection
@@ -10,15 +12,17 @@ def calculate_sma(prices, period: int):
     """Return date/value pairs for a simple moving average over valid closes."""
     if period <= 0:
         raise ValueError("SMA period must be positive.")
-    ordered = sorted(
-        (
-            {"price_date": item["price_date"], "close_price": Decimal(str(item["close_price"]))}
-            for item in prices
-            if item.get("price_date") is not None
-            and item.get("close_price") is not None
-        ),
-        key=lambda item: item["price_date"],
-    )
+    ordered = []
+    for item in prices:
+        if item.get("price_date") is None or item.get("close_price") is None:
+            continue
+        close_price = Decimal(str(item["close_price"]))
+        if close_price.is_finite() and close_price >= 0:
+            ordered.append({
+                "price_date": item["price_date"],
+                "close_price": close_price,
+            })
+    ordered.sort(key=lambda item: item["price_date"])
     result = []
     for index in range(period - 1, len(ordered)):
         window = ordered[index - period + 1 : index + 1]
@@ -77,6 +81,81 @@ def list_historical_prices(
         return cursor.fetchall()
     finally:
         cursor.close()
+
+
+def list_historical_closes(connection: MySQLConnection, stock_ids):
+    """Load stored closes for the requested stock IDs, never fabricating prices."""
+    valid_ids = sorted(
+        {int(stock_id) for stock_id in stock_ids if isinstance(stock_id, int) and stock_id > 0}
+    )
+    if not valid_ids:
+        return {}
+    placeholders = ",".join(["%s"] * len(valid_ids))
+    cursor = connection.cursor(dictionary=True)
+    try:
+        cursor.execute(
+            f"""
+            SELECT stock_id, price_date, close_price
+            FROM historical_prices
+            WHERE stock_id IN ({placeholders})
+            ORDER BY stock_id, price_date
+            """,
+            tuple(valid_ids),
+        )
+        grouped = defaultdict(list)
+        for row in cursor.fetchall():
+            grouped[row["stock_id"]].append(row)
+        return dict(grouped)
+    finally:
+        cursor.close()
+
+
+def upsert_historical_prices(connection: MySQLConnection, stock_id: int, rows):
+    """Safely add provider history without replacing or deleting existing data."""
+    if not isinstance(stock_id, int) or stock_id <= 0:
+        raise ValueError("A valid stock ID is required.")
+    if not isinstance(rows, list) or not rows:
+        return 0
+
+    cursor = None
+    saved = 0
+    try:
+        connection.start_transaction()
+        cursor = connection.cursor()
+        for row in rows:
+            cursor.execute(
+                """
+                INSERT INTO historical_prices (
+                    stock_id, price_date, open_price, high_price,
+                    low_price, close_price, volume
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                ON DUPLICATE KEY UPDATE
+                    open_price = VALUES(open_price),
+                    high_price = VALUES(high_price),
+                    low_price = VALUES(low_price),
+                    close_price = VALUES(close_price),
+                    volume = VALUES(volume)
+                """,
+                (
+                    stock_id,
+                    row["price_date"],
+                    row["open_price"],
+                    row["high_price"],
+                    row["low_price"],
+                    row["close_price"],
+                    row["volume"],
+                ),
+            )
+            saved += 1
+        connection.commit()
+        return saved
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        if cursor is not None:
+            cursor.close()
 
 
 def import_historical_csv(connection: MySQLConnection, file_bytes: bytes) -> int:
@@ -176,9 +255,10 @@ def portfolio_analytics(holdings):
         else None
     )
     unrealized = current_value - total_invested if current_value is not None else None
+    total_profit_loss = realized + unrealized if unrealized is not None else None
     return_percentage = (
-        ((realized + unrealized) / total_invested) * Decimal("100")
-        if total_invested and unrealized is not None
+        (total_profit_loss / total_invested) * Decimal("100")
+        if total_invested and total_profit_loss is not None
         else None
     )
     return {
@@ -186,5 +266,271 @@ def portfolio_analytics(holdings):
         "current_value": current_value,
         "unrealized": unrealized,
         "realized": realized,
+        "total_profit_loss": total_profit_loss,
         "return_percentage": return_percentage,
+    }
+
+
+def validate_risk_threshold(value, default, minimum=0.01, maximum=100.0):
+    """Validate a percentage threshold and fall back to a documented default."""
+    try:
+        threshold = Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError):
+        return Decimal(str(default))
+    if not threshold.is_finite() or threshold < Decimal(str(minimum)) or threshold > Decimal(str(maximum)):
+        return Decimal(str(default))
+    return threshold
+
+
+def calculate_portfolio_risk(
+    holdings,
+    concentration_threshold=30,
+    sector_threshold=50,
+    drawdown_threshold=20,
+    volatility_threshold=20,
+    historical_by_stock=None,
+):
+    """
+    Produce explanatory alerts from existing holdings and stored closes.
+
+    Concentration uses available market value only. Sector data is unavailable
+    until a sector field is supplied by the schema/provider; no sector is inferred.
+    Historical drawdown is peak-to-trough percentage over the supplied closes.
+    Volatility is annualized sample volatility of daily close-to-close returns.
+    """
+    concentration_threshold = validate_risk_threshold(concentration_threshold, 30)
+    sector_threshold = validate_risk_threshold(sector_threshold, 50)
+    drawdown_threshold = validate_risk_threshold(drawdown_threshold, 20)
+    volatility_threshold = validate_risk_threshold(volatility_threshold, 20)
+    historical_by_stock = historical_by_stock or {}
+
+    alerts = []
+    priced_holdings = [
+        holding for holding in holdings
+        if holding.get("market_value") is not None
+        and Decimal(str(holding["market_value"])) > 0
+    ]
+    total_market_value = sum(
+        (Decimal(str(holding["market_value"])) for holding in priced_holdings),
+        Decimal("0"),
+    )
+
+    if not holdings:
+        return {
+            "alerts": [{
+                "severity": "Info",
+                "category": "Portfolio",
+                "title": "No holdings to assess",
+                "message": "Record a buy transaction to begin portfolio risk monitoring.",
+                "value": None,
+                "threshold": None,
+            }],
+            "score": None,
+            "priced_total": Decimal("0"),
+            "concentration_threshold": concentration_threshold,
+            "sector_threshold": sector_threshold,
+            "drawdown_threshold": drawdown_threshold,
+            "volatility_threshold": volatility_threshold,
+            "sector_status": "unavailable",
+        }
+
+    unpriced = [
+        holding for holding in holdings
+        if holding.get("price_status", "missing") != "available"
+    ]
+    if unpriced:
+        price_details = []
+        for holding in unpriced:
+            status = str(holding.get("price_status", "missing"))
+            price_date = holding.get("price_date")
+            timestamp = (
+                price_date.isoformat()
+                if hasattr(price_date, "isoformat")
+                else str(price_date)
+                if price_date
+                else "timestamp unavailable"
+            )
+            price_details.append(
+                f"{holding['symbol']} ({status}; last update: {timestamp})"
+            )
+        alerts.append({
+            "severity": "High",
+            "category": "Price data quality",
+            "title": "Important prices are unavailable",
+            "message": (
+                f"{'; '.join(price_details)}. "
+                "Allocation and portfolio-wide risk cannot be scored confidently."
+            ),
+            "value": None,
+            "threshold": None,
+        })
+
+    if total_market_value <= 0:
+        alerts.append({
+            "severity": "High",
+            "category": "Price data quality",
+            "title": "No reliable portfolio market value",
+            "message": (
+                "The total market value is zero or unavailable. "
+                "Concentration percentages are not calculated."
+            ),
+            "value": Decimal("0"),
+            "threshold": None,
+        })
+    else:
+        for holding in priced_holdings:
+            market_value = Decimal(str(holding["market_value"]))
+            allocation = (market_value / total_market_value) * Decimal("100")
+            if allocation > concentration_threshold:
+                alerts.append({
+                    "severity": "Warning",
+                    "category": "Portfolio concentration",
+                    "title": f"{holding['symbol']} concentration",
+                    "message": (
+                        f"{holding['symbol']} represents {allocation:.2f}% of the "
+                        f"reliably priced portfolio market value, above the "
+                        f"{concentration_threshold:.2f}% threshold."
+                    ),
+                    "value": allocation,
+                    "threshold": concentration_threshold,
+                })
+
+    sector_data_available = any(
+        holding.get("sector") not in (None, "")
+        for holding in holdings
+    )
+    if sector_data_available:
+        sectors = defaultdict(Decimal)
+        for holding in priced_holdings:
+            sector = str(holding.get("sector", "")).strip()
+            if sector:
+                sectors[sector] += Decimal(str(holding["market_value"]))
+        if total_market_value > 0:
+            for sector, market_value in sectors.items():
+                allocation = (market_value / total_market_value) * Decimal("100")
+                if allocation > sector_threshold:
+                    alerts.append({
+                        "severity": "Warning",
+                        "category": "Sector concentration",
+                        "title": f"{sector} sector concentration",
+                        "message": (
+                            f"{sector} represents {allocation:.2f}% of the reliably "
+                            f"priced portfolio, above the {sector_threshold:.2f}% threshold."
+                        ),
+                        "value": allocation,
+                        "threshold": sector_threshold,
+                    })
+    else:
+        alerts.append({
+            "severity": "Info",
+            "category": "Sector concentration",
+            "title": "Sector data unavailable",
+            "message": (
+                "The current holdings schema does not contain reliable sector "
+                "classification, so sector concentration is not estimated."
+            ),
+            "value": None,
+            "threshold": sector_threshold,
+        })
+
+    for holding in holdings:
+        observations = historical_by_stock.get(holding["stock_id"], [])
+        valid_closes = []
+        for observation in sorted(observations, key=lambda item: item["price_date"]):
+            close = observation.get("close_price")
+            if close is not None:
+                decimal_close = Decimal(str(close))
+                if decimal_close.is_finite() and decimal_close > 0:
+                    valid_closes.append(decimal_close)
+        if len(valid_closes) < 2:
+            continue
+
+        peak = valid_closes[0]
+        max_drawdown = Decimal("0")
+        for close in valid_closes:
+            if close > peak:
+                peak = close
+            drawdown = ((peak - close) / peak) * Decimal("100")
+            if drawdown > max_drawdown:
+                max_drawdown = drawdown
+        if max_drawdown >= drawdown_threshold:
+            alerts.append({
+                "severity": "Warning",
+                "category": "Historical movement",
+                "title": f"{holding['symbol']} historical drawdown",
+                "message": (
+                    f"{holding['symbol']} recorded a {max_drawdown:.2f}% maximum "
+                    f"peak-to-trough drawdown over {len(valid_closes)} stored closes, "
+                    f"meeting/exceeding the {drawdown_threshold:.2f}% threshold. "
+                    "This is historical measurement, not a forecast."
+                ),
+                "value": max_drawdown,
+                "threshold": drawdown_threshold,
+            })
+
+        returns = []
+        for previous, current in zip(valid_closes, valid_closes[1:]):
+            if previous > 0:
+                returns.append(float((current - previous) / previous))
+        if len(returns) >= 2:
+            mean = sum(returns) / len(returns)
+            variance = sum((value - mean) ** 2 for value in returns) / (len(returns) - 1)
+            annualized = math.sqrt(max(variance, 0.0)) * math.sqrt(252) * 100
+            annualized_decimal = Decimal(str(annualized))
+            if annualized_decimal >= volatility_threshold:
+                alerts.append({
+                    "severity": "Warning",
+                    "category": "Historical movement",
+                    "title": f"{holding['symbol']} historical volatility",
+                    "message": (
+                        f"{holding['symbol']} has {annualized_decimal:.2f}% annualized "
+                        f"sample volatility across {len(returns)} daily close-to-close "
+                        f"returns, meeting/exceeding the {volatility_threshold:.2f}% threshold. "
+                        "This is a historical observation, not a forecast."
+                    ),
+                    "value": annualized_decimal,
+                    "threshold": volatility_threshold,
+                })
+
+    if not unpriced and total_market_value > 0:
+        score = 0
+        score += sum(
+            3 for alert in alerts
+            if alert["category"] == "Portfolio concentration"
+        )
+        score += sum(
+            2 for alert in alerts
+            if alert["category"] == "Sector concentration"
+            and alert["severity"] != "Info"
+        )
+        score += sum(
+            2 for alert in alerts
+            if alert["category"] == "Historical movement"
+        )
+        score = min(score, 10)
+    else:
+        score = None
+
+    if not alerts:
+        alerts.append({
+            "severity": "Info",
+            "category": "Portfolio",
+            "title": "No configured thresholds breached",
+            "message": (
+                "Current concentration and sufficient historical measurements "
+                "remain below the configured thresholds."
+            ),
+            "value": None,
+            "threshold": None,
+        })
+
+    return {
+        "alerts": alerts,
+        "score": score,
+        "priced_total": total_market_value,
+        "concentration_threshold": concentration_threshold,
+        "sector_threshold": sector_threshold,
+        "drawdown_threshold": drawdown_threshold,
+        "volatility_threshold": volatility_threshold,
+        "sector_status": "available" if sector_data_available else "unavailable",
     }

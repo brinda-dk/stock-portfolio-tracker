@@ -1,7 +1,7 @@
 import os
 import hmac
 import secrets
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 from functools import wraps
 
@@ -10,6 +10,7 @@ from dotenv import load_dotenv
 from flask import (
     Flask,
     flash,
+    jsonify,
     redirect,
     render_template,
     request,
@@ -29,6 +30,7 @@ def create_app() -> Flask:
     app.config["DB_PASSWORD"] = os.getenv("DB_PASSWORD", "")
     app.config["DB_NAME"] = os.getenv("DB_NAME", "stock_portfolio")
     app.config["SECRET_KEY"] = os.getenv("SECRET_KEY") or os.urandom(32)
+    app.config["TWELVE_DATA_API_KEY"] = os.getenv("TWELVE_DATA_API_KEY", "")
     app.config["SESSION_COOKIE_SECURE"] = os.getenv(
         "SESSION_COOKIE_SECURE", "0"
     ).lower() in {"1", "true", "yes"}
@@ -166,15 +168,31 @@ def create_app() -> Flask:
     @login_required
     def dashboard():
         from services.database import get_db_connection
-        from services.analytics_service import portfolio_analytics
+        from services.analytics_service import (
+            calculate_portfolio_risk,
+            list_historical_closes,
+            portfolio_analytics,
+        )
         from services.transaction_service import get_holdings
 
         connection = get_db_connection()
         try:
             holdings = get_holdings(connection, session["user_id"])
+            historical_by_stock = list_historical_closes(
+                connection,
+                [holding["stock_id"] for holding in holdings],
+            )
         finally:
             connection.close()
         analytics = portfolio_analytics(holdings)
+        risk = calculate_portfolio_risk(
+            holdings,
+            concentration_threshold=os.getenv("RISK_CONCENTRATION_THRESHOLD", "30"),
+            sector_threshold=os.getenv("RISK_SECTOR_THRESHOLD", "50"),
+            drawdown_threshold=os.getenv("RISK_DRAWDOWN_THRESHOLD", "20"),
+            volatility_threshold=os.getenv("RISK_VOLATILITY_THRESHOLD", "20"),
+            historical_by_stock=historical_by_stock,
+        )
         return render_template(
             "dashboard.html",
             user_name=session["user_name"],
@@ -184,6 +202,7 @@ def create_app() -> Flask:
             unrealized=analytics["unrealized"],
             realized=analytics["realized"],
             analytics=analytics,
+            risk=risk,
         )
 
     @app.route("/historical-prices", methods=["GET", "POST"])
@@ -194,9 +213,14 @@ def create_app() -> Flask:
             import_historical_csv,
             list_historical_prices,
             prepare_chart_data,
+            upsert_historical_prices,
         )
         from services.database import get_db_connection
         from services.transaction_service import list_stocks
+        from services.market_data_service import (
+            MarketDataError,
+            get_twelve_data_time_series,
+        )
 
         selected_stock = request.values.get("stock_id", "").strip()
         start_text = request.values.get("start_date", "").strip()
@@ -216,7 +240,48 @@ def create_app() -> Flask:
         if start_date and end_date and start_date > end_date:
             error = "Start date cannot be after end date."
 
-        if request.method == "POST":
+        if request.method == "POST" and request.form.get("fetch_history") == "1":
+            if not selected_stock.isdigit():
+                flash("Select a valid stock before fetching history.", "danger")
+            elif error:
+                flash(error, "danger")
+            else:
+                connection = get_db_connection()
+                try:
+                    stocks_for_fetch = list_stocks(connection)
+                    selected = next(
+                        (
+                            stock for stock in stocks_for_fetch
+                            if stock["stock_id"] == int(selected_stock)
+                        ),
+                        None,
+                    )
+                    if selected is None:
+                        flash("That stock does not exist.", "danger")
+                    else:
+                        provider_rows = get_twelve_data_time_series(
+                            selected["symbol"],
+                            start_date=start_date,
+                            end_date=end_date,
+                            api_key=app.config["TWELVE_DATA_API_KEY"],
+                        )
+                        saved = upsert_historical_prices(
+                            connection,
+                            int(selected_stock),
+                            provider_rows,
+                        )
+                        if saved:
+                            flash(
+                                f"Fetched and saved {saved} historical observation(s).",
+                                "success",
+                            )
+                        else:
+                            flash("The provider returned no historical observations.", "warning")
+                except (ValueError, MarketDataError) as exc:
+                    flash(str(exc), "danger")
+                finally:
+                    connection.close()
+        elif request.method == "POST":
             upload = request.files.get("price_file")
             if upload is None or not upload.filename.lower().endswith(".csv"):
                 flash("Choose a CSV file to import.", "danger")
@@ -262,19 +327,36 @@ def create_app() -> Flask:
     @app.get("/analytics")
     @login_required
     def analytics():
-        from services.analytics_service import portfolio_analytics
+        from services.analytics_service import (
+            calculate_portfolio_risk,
+            list_historical_closes,
+            portfolio_analytics,
+        )
         from services.database import get_db_connection
         from services.transaction_service import get_holdings
 
         connection = get_db_connection()
         try:
             holdings = get_holdings(connection, session["user_id"])
+            historical_by_stock = list_historical_closes(
+                connection,
+                [holding["stock_id"] for holding in holdings],
+            )
         finally:
             connection.close()
+        risk = calculate_portfolio_risk(
+            holdings,
+            concentration_threshold=os.getenv("RISK_CONCENTRATION_THRESHOLD", "30"),
+            sector_threshold=os.getenv("RISK_SECTOR_THRESHOLD", "50"),
+            drawdown_threshold=os.getenv("RISK_DRAWDOWN_THRESHOLD", "20"),
+            volatility_threshold=os.getenv("RISK_VOLATILITY_THRESHOLD", "20"),
+            historical_by_stock=historical_by_stock,
+        )
         return render_template(
             "analytics.html",
             analytics=portfolio_analytics(holdings),
             holdings=holdings,
+            risk=risk,
         )
 
     @app.route("/transactions", methods=["GET", "POST"])
@@ -313,6 +395,8 @@ def create_app() -> Flask:
 
                 if error is None and transaction_type not in {"BUY", "SELL"}:
                     error = "Choose either Buy or Sell."
+                elif error is None and (stock_id <= 0):
+                    error = "Choose a valid stock."
                 elif error is None and (
                     not quantity.is_finite()
                     or not price.is_finite()
@@ -380,32 +464,76 @@ def create_app() -> Flask:
     @login_required
     def stock_explorer():
         from services.database import get_db_connection
-        from services.stock_service import search_stocks
+        from services.market_data_service import MarketDataError, search_twelve_data
 
         search_term = request.args.get("q", "").strip()
-        stocks = []
+        provider_results = []
+        provider_message = None
         if len(search_term) > 100:
             flash("Search text must be 100 characters or fewer.", "danger")
-        else:
-            connection = get_db_connection()
+        elif search_term:
             try:
-                stocks = search_stocks(connection, search_term)
-            finally:
-                connection.close()
+                provider_results = search_twelve_data(
+                    search_term,
+                    api_key=app.config["TWELVE_DATA_API_KEY"],
+                )
+            except ValueError as exc:
+                provider_message = str(exc)
+            except MarketDataError as exc:
+                provider_message = str(exc)
+            if not provider_results and not provider_message:
+                provider_message = "No verified securities found. Try a ticker or company name."
+
+        connection = get_db_connection()
+        try:
+            from services.stock_service import search_stocks
+            local_stocks = search_stocks(connection, search_term) if search_term else []
+        finally:
+            connection.close()
         return render_template(
             "stocks.html",
-            stocks=stocks,
+            stocks=local_stocks,
+            provider_results=provider_results,
+            provider_message=provider_message,
             search_term=search_term,
             has_searched=bool(search_term),
         )
+
+    @app.get("/stocks/search")
+    @login_required
+    def stock_search_api():
+        from services.market_data_service import MarketDataError, search_twelve_data
+
+        search_term = request.args.get("q", "").strip()
+        if not search_term:
+            return jsonify({"results": [], "message": "Enter a company name or ticker symbol."})
+        if len(search_term) > 100:
+            return jsonify({"results": [], "message": "Search text must be 100 characters or fewer."})
+        try:
+            results = search_twelve_data(
+                search_term,
+                api_key=app.config["TWELVE_DATA_API_KEY"],
+            )
+        except ValueError as exc:
+            return jsonify({"results": [], "message": str(exc)})
+        except MarketDataError as exc:
+            return jsonify({"results": [], "message": str(exc)})
+        if not results:
+            return jsonify({"results": [], "message": "No verified securities found."})
+        return jsonify({"results": results, "message": None})
 
     @app.post("/stocks/add")
     @login_required
     def add_stock():
         from services.database import get_db_connection
-        from services.stock_service import create_stock
+        from services.market_data_service import (
+            MarketDataError,
+            normalize_provider_symbol,
+            search_twelve_data,
+        )
+        from services.stock_service import create_stock, normalize_symbol
 
-        symbol = request.form.get("symbol", "").strip().upper()
+        symbol = normalize_symbol(request.form.get("symbol", ""))
         company_name = request.form.get("company_name", "").strip()
         exchange_name = request.form.get("exchange_name", "").strip().upper()
 
@@ -416,14 +544,47 @@ def create_app() -> Flask:
             or len(symbol) > 20
             or len(company_name) > 255
             or len(exchange_name) > 100
-            or not symbol.replace(".", "").replace("-", "").isalnum()
         ):
             flash("Enter a valid symbol, company name, and exchange.", "danger")
+            return redirect(url_for("stock_explorer"))
+        try:
+            symbol = normalize_provider_symbol(symbol)
+        except ValueError as exc:
+            flash(str(exc), "danger")
+            return redirect(url_for("stock_explorer"))
+
+        # Re-verify the selected provider record instead of trusting browser fields.
+        try:
+            provider_results = search_twelve_data(
+                symbol,
+                api_key=app.config["TWELVE_DATA_API_KEY"],
+            )
+        except (ValueError, MarketDataError) as exc:
+            flash(str(exc), "danger")
+            return redirect(url_for("stock_explorer"))
+
+        selected = next(
+            (
+                item
+                for item in provider_results
+                if item["symbol"] == symbol
+                and item["company_name"].lower() == company_name.lower()
+                and item["exchange_name"].lower() == exchange_name.lower()
+            ),
+            None,
+        )
+        if selected is None:
+            flash("That security could not be verified with the market-data provider.", "danger")
             return redirect(url_for("stock_explorer"))
 
         connection = get_db_connection()
         try:
-            if create_stock(connection, symbol, company_name, exchange_name):
+            if create_stock(
+                connection,
+                selected["symbol"],
+                selected["company_name"],
+                selected["exchange_name"],
+            ):
                 flash(f"{symbol} was added to the stock database.", "success")
             else:
                 flash(f"{symbol} already exists in the stock database.", "warning")
@@ -435,14 +596,78 @@ def create_app() -> Flask:
     @login_required
     def watchlist():
         from services.database import get_db_connection
+        from services.market_data_service import (
+            MarketDataError,
+            get_twelve_data_quotes,
+        )
         from services.stock_service import get_user_watchlist
 
-        connection = get_db_connection()
+        watchlist_error = None
         try:
-            entries = get_user_watchlist(connection, session["user_id"])
-        finally:
-            connection.close()
-        return render_template("watchlist.html", entries=entries)
+            connection = get_db_connection()
+            try:
+                entries = get_user_watchlist(connection, session["user_id"])
+            finally:
+                connection.close()
+        except (RuntimeError, Error) as exc:
+            app.logger.error("Watchlist database query failed: %s", exc)
+            entries = []
+            watchlist_error = "Watchlist data is temporarily unavailable. Please try again."
+
+        entries = list(entries)
+        search_term = request.args.get("q", "").strip().lower()
+        sort_by = request.args.get("sort", "symbol").lower()
+        if len(search_term) > 100:
+            flash("Filter text must be 100 characters or fewer.", "danger")
+            search_term = ""
+
+        if search_term:
+            entries = [
+                entry for entry in entries
+                if search_term in entry["symbol"].lower()
+                or search_term in entry["company_name"].lower()
+            ]
+
+        try:
+            quote_map = get_twelve_data_quotes(
+                [entry["symbol"] for entry in entries],
+                api_key=app.config["TWELVE_DATA_API_KEY"],
+            )
+        except (MarketDataError, KeyError, TypeError, ValueError, OSError, TimeoutError) as exc:
+            app.logger.warning("Watchlist market-data request failed safely")
+            quote_map = {}
+            watchlist_error = "Market prices are temporarily unavailable."
+        for entry in entries:
+            quote = quote_map.get(entry["symbol"], {"status": "missing", "message": "No reliable quote supplied"})
+            entry["quote"] = quote
+
+        if sort_by == "price":
+            entries.sort(
+                key=lambda entry: (
+                    entry["quote"].get("price") is None,
+                    -(entry["quote"].get("price") or 0),
+                    entry["symbol"],
+                ),
+            )
+        elif sort_by == "change":
+            entries.sort(
+                key=lambda entry: (
+                    entry["quote"].get("percent_change") is None,
+                    -(entry["quote"].get("percent_change") or 0),
+                    entry["symbol"],
+                ),
+            )
+        else:
+            sort_by = "symbol"
+            entries.sort(key=lambda entry: entry["symbol"])
+
+        return render_template(
+            "watchlist.html",
+            entries=entries,
+            search_term=search_term,
+            sort_by=sort_by,
+            watchlist_error=watchlist_error,
+        )
 
     @app.post("/watchlist/add/<int:stock_id>")
     @login_required
@@ -450,6 +675,9 @@ def create_app() -> Flask:
         from services.database import get_db_connection
         from services.stock_service import add_to_watchlist, find_stock_by_id
 
+        if stock_id <= 0:
+            flash("That stock ID is invalid.", "danger")
+            return redirect(url_for("stock_explorer"))
         connection = get_db_connection()
         try:
             stock = find_stock_by_id(connection, stock_id)
@@ -469,6 +697,9 @@ def create_app() -> Flask:
         from services.database import get_db_connection
         from services.stock_service import remove_from_watchlist
 
+        if stock_id <= 0:
+            flash("That stock ID is invalid.", "danger")
+            return redirect(url_for("watchlist"))
         connection = get_db_connection()
         try:
             removed = remove_from_watchlist(

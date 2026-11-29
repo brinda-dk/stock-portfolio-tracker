@@ -1,5 +1,5 @@
 from collections import defaultdict
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from secrets import token_urlsafe
 
@@ -7,6 +7,8 @@ from mysql.connector import MySQLConnection
 
 
 ZERO = Decimal("0")
+QUANTITY_PRECISION = Decimal("0.000001")
+PRICE_PRECISION = Decimal("0.000001")
 
 
 def new_submission_token() -> str:
@@ -38,6 +40,12 @@ def record_transaction(
     transaction_date: date,
 ) -> None:
     """Record a transaction after locking and validating the user's holding."""
+    if not isinstance(stock_id, int) or isinstance(stock_id, bool) or stock_id <= 0:
+        raise ValueError("A valid stock ID is required.")
+    if not isinstance(transaction_date, date):
+        raise ValueError("A valid transaction date is required.")
+    quantity = Decimal(str(quantity))
+    price_per_share = Decimal(str(price_per_share))
     if transaction_type not in {"BUY", "SELL"}:
         raise ValueError("Transaction type must be BUY or SELL.")
     if (
@@ -47,6 +55,10 @@ def record_transaction(
         or price_per_share <= ZERO
     ):
         raise ValueError("Quantity and price must both be greater than zero.")
+    if quantity.as_tuple().exponent < -6:
+        raise ValueError("Quantity must have no more than six decimal places.")
+    if price_per_share.as_tuple().exponent < -6:
+        raise ValueError("Price must have no more than six decimal places.")
 
     cursor = None
     try:
@@ -187,7 +199,20 @@ def get_holdings(connection: MySQLConnection, user_id: int):
             continue
         stock_id = stock_transactions[0]["stock_id"]
         latest_price = prices.get(stock_id)
-        current_price = latest_price["close_price"] if latest_price else None
+        current_price = None
+        price_status = "missing"
+        if latest_price:
+            candidate = Decimal(str(latest_price["close_price"]))
+            if candidate.is_finite() and candidate > ZERO:
+                price_status = (
+                    "stale"
+                    if latest_price["price_date"] < date.today() - timedelta(days=7)
+                    else "available"
+                )
+                if price_status == "available":
+                    current_price = candidate
+            else:
+                price_status = "missing"
         market_value = (
             position["current_quantity"] * current_price
             if current_price is not None
@@ -196,6 +221,11 @@ def get_holdings(connection: MySQLConnection, user_id: int):
         unrealized = (
             market_value - position["remaining_cost_basis"]
             if market_value is not None
+            else None
+        )
+        return_percentage = (
+            (unrealized / position["remaining_cost_basis"]) * Decimal("100")
+            if unrealized is not None and position["remaining_cost_basis"] > ZERO
             else None
         )
         holdings.append(
@@ -213,12 +243,47 @@ def get_holdings(connection: MySQLConnection, user_id: int):
                 "remaining_cost_basis": position["remaining_cost_basis"],
                 "current_price": current_price,
                 "price_date": latest_price["price_date"] if latest_price else None,
+                "price_status": price_status,
                 "market_value": market_value,
                 "unrealized_profit_loss": unrealized,
                 "realized_profit_loss": position["realized_profit_loss"],
+                "total_profit_loss": position["realized_profit_loss"] + (unrealized or ZERO),
+                "return_percentage": return_percentage,
+                "cost_of_sold_shares": position["cost_of_sold_shares"],
+                "cash_proceeds": position["cash_proceeds"],
             }
         )
     return holdings
+
+
+def get_realized_profit_loss(connection: MySQLConnection, user_id: int) -> Decimal:
+    """Calculate realized P/L across all of a user's BUY/SELL ledger entries."""
+    cursor = connection.cursor(dictionary=True)
+    try:
+        cursor.execute(
+            """
+            SELECT t.stock_id, t.transaction_type, t.quantity,
+                   t.price_per_share, t.transaction_date, t.transaction_id
+            FROM transactions AS t
+            WHERE t.user_id = %s
+            ORDER BY t.stock_id, t.transaction_date, t.transaction_id
+            """,
+            (user_id,),
+        )
+        transactions = cursor.fetchall()
+    finally:
+        cursor.close()
+
+    grouped = defaultdict(list)
+    for transaction in transactions:
+        grouped[transaction["stock_id"]].append(transaction)
+    return sum(
+        (
+            _position_from_transactions(stock_transactions)["realized_profit_loss"]
+            for stock_transactions in grouped.values()
+        ),
+        ZERO,
+    )
 
 
 def _calculate_position(transactions):
@@ -232,6 +297,8 @@ def _position_from_transactions(transactions):
     bought_quantity = ZERO
     sold_quantity = ZERO
     realized_profit_loss = ZERO
+    cost_of_sold_shares = ZERO
+    cash_proceeds = ZERO
 
     for transaction in transactions:
         transaction_quantity = Decimal(str(transaction["quantity"]))
@@ -241,10 +308,15 @@ def _position_from_transactions(transactions):
             cost_basis += transaction_quantity * price
             bought_quantity += transaction_quantity
         else:
+            if transaction_quantity > quantity:
+                raise ValueError("The transaction ledger contains an oversell.")
             average_cost = cost_basis / quantity if quantity else ZERO
             quantity -= transaction_quantity
             cost_basis -= transaction_quantity * average_cost
             sold_quantity += transaction_quantity
+            sold_cost = transaction_quantity * average_cost
+            cost_of_sold_shares += sold_cost
+            cash_proceeds += transaction_quantity * price
             realized_profit_loss += transaction_quantity * (price - average_cost)
 
     return {
@@ -253,4 +325,6 @@ def _position_from_transactions(transactions):
         "current_quantity": quantity,
         "remaining_cost_basis": cost_basis,
         "realized_profit_loss": realized_profit_loss,
+        "cost_of_sold_shares": cost_of_sold_shares,
+        "cash_proceeds": cash_proceeds,
     }

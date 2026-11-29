@@ -21,6 +21,36 @@
             <div class="metric-card"><span class="metric-label">Realized P/L</span><strong>${{ "{:,.2f}".format(realized) }}</strong><small>Weighted-average method</small></div>
         </section>
 
+        <section class="panel-card risk-alerts-panel" aria-labelledby="risk-alerts-heading">
+            <div class="panel-heading">
+                <div>
+                    <p class="eyebrow">PORTFOLIO RISK</p>
+                    <h2 id="risk-alerts-heading">Risk alerts</h2>
+                </div>
+                {% if risk.score is not none %}
+                    <span class="panel-period">Monitoring score: {{ risk.score }}/10</span>
+                {% else %}
+                    <span class="panel-period">Score unavailable</span>
+                {% endif %}
+            </div>
+            <p class="risk-method">Allocations use reliably priced market value only. A score is not shown when important prices are missing or stale.</p>
+            <div class="risk-alert-list">
+                {% for alert in risk.alerts %}
+                    <article class="risk-alert risk-{{ alert.severity|lower }}">
+                        <div>
+                            <span class="risk-severity">{{ alert.severity }}</span>
+                            <span class="risk-category">{{ alert.category }}</span>
+                        </div>
+                        <h3>{{ alert.title }}</h3>
+                        <p>{{ alert.message }}</p>
+                        {% if alert.value is not none and alert.threshold is not none %}
+                            <small>Measured: {{ "{:,.2f}".format(alert.value) }}% · Threshold: {{ "{:,.2f}".format(alert.threshold) }}%</small>
+                        {% endif %}
+                    </article>
+                {% endfor %}
+            </div>
+        </section>
+
         <section class="dashboard-grid">
             <div class="panel-card performance-panel">
                 <div class="panel-heading"><div><p class="eyebrow">PERFORMANCE</p><h2>Portfolio performance</h2></div><span class="panel-period">Since inception</span></div>
@@ -37,7 +67,7 @@
             {% if holdings %}
                 <div class="holdings-table-wrap">
                     <table class="holdings-table">
-                        <thead><tr><th>Security</th><th>Shares</th><th>Avg. cost</th><th>Invested cost</th><th>Market price</th><th>Market value</th><th>Unrealized P/L</th></tr></thead>
+                        <thead><tr><th>Security</th><th>Shares</th><th>Avg. cost</th><th>Invested cost</th><th>Market price</th><th>Market value</th><th>Unrealized P/L</th><th>Return</th></tr></thead>
                         <tbody>
                             {% for holding in holdings %}
                                 <tr>
@@ -45,9 +75,20 @@
                                     <td>{{ "{:,.6f}".format(holding.current_quantity) }}</td>
                                     <td>${{ "{:,.2f}".format(holding.average_cost) }}</td>
                                     <td>${{ "{:,.2f}".format(holding.remaining_cost_basis) }}</td>
-                                    <td>{{ "${:,.2f}".format(holding.current_price) if holding.current_price is not none else "Price unavailable" }}</td>
+                                    <td>
+                                        {% if holding.price_status == "available" %}
+                                            ${{ "{:,.2f}".format(holding.current_price) }}
+                                            <small>{{ holding.price_date.strftime("%d %b %Y") }}</small>
+                                        {% elif holding.price_status == "stale" %}
+                                            Price stale
+                                            <small>Latest: {{ holding.price_date.strftime("%d %b %Y") }}</small>
+                                        {% else %}
+                                            Price unavailable
+                                        {% endif %}
+                                    </td>
                                     <td>{{ "${:,.2f}".format(holding.market_value) if holding.market_value is not none else "—" }}</td>
                                     <td>{{ "${:,.2f}".format(holding.unrealized_profit_loss) if holding.unrealized_profit_loss is not none else "—" }}</td>
+                                    <td>{{ "{:,.2f}".format(holding.return_percentage) ~ "%" if holding.return_percentage is not none else "—" }}</td>
                                 </tr>
                             {% endfor %}
                         </tbody>

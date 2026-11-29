@@ -18,6 +18,23 @@
                 <input type="date" name="end_date" value="{{ end_date }}" aria-label="End date">
                 <button class="filter-button" type="submit">View history</button>
             </form>
+            <div class="range-actions" aria-label="Quick date ranges">
+                <span>Quick range</span>
+                <button type="button" class="range-button" data-range="30">1 month</button>
+                <button type="button" class="range-button" data-range="90">3 months</button>
+                <button type="button" class="range-button" data-range="180">6 months</button>
+                <button type="button" class="range-button" data-range="365">1 year</button>
+            </div>
+            {% if selected_stock %}
+            <form class="provider-fetch-form" method="post">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="fetch_history" value="1">
+                <input type="hidden" name="stock_id" value="{{ selected_stock }}">
+                <input type="hidden" name="start_date" value="{{ start_date }}">
+                <input type="hidden" name="end_date" value="{{ end_date }}">
+                <button class="filter-button" type="submit">Fetch provider history</button>
+            </form>
+            {% endif %}
             <p class="form-note">SMA20 and SMA50 are historical indicators calculated from actual closing prices; they are not predictions.</p>
         </section>
         <section class="panel-card csv-import-card">
@@ -34,6 +51,7 @@
         {% if prices %}
             <section class="panel-card chart-panel">
                 <div class="panel-heading"><div><p class="eyebrow">CLOSING PRICE</p><h2>Historical trend</h2></div><span class="panel-period">{{ prices|length }} observations</span></div>
+                <p class="form-note">Historical daily closes only — not live or delayed quotes. Source: stored CSV/provider record or MySQL historical table. Oldest–latest dates are shown below.</p>
                 <canvas id="history-chart" aria-label="Historical closing price chart"></canvas>
             </section>
             <section class="panel-card history-panel">
@@ -59,11 +77,26 @@ const historyData = JSON.parse(document.getElementById("history-chart-data").tex
 new Chart(document.getElementById("history-chart"), {
     type: "line",
     data: { labels: historyData.labels, datasets: [
-        { label: "Close", data: historyData.close, borderColor: "#8f6e32", backgroundColor: "rgba(212,175,112,.12)", tension: .25 },
-        { label: "SMA20", data: historyData.sma20, borderColor: "#0b1220", spanGaps: true, tension: .25 },
-        { label: "SMA50", data: historyData.sma50, borderColor: "#929bae", spanGaps: true, tension: .25 }
+        { label: "Close", data: historyData.close, borderColor: "#8f6e32", backgroundColor: "rgba(212,175,112,.12)", pointRadius: 2, tension: .25 },
+        { label: "SMA20", data: historyData.sma20, borderColor: "#0b1220", pointRadius: 0, spanGaps: true, tension: .25 },
+        { label: "SMA50", data: historyData.sma50, borderColor: "#929bae", pointRadius: 0, spanGaps: true, tension: .25 }
     ]},
-    options: { responsive: true, interaction: { mode: "index", intersect: false }, scales: { y: { title: { display: true, text: "Price" } }, x: { title: { display: true, text: "Date" } } } }
+    options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        interaction: { mode: "index", intersect: false },
+        plugins: {
+            legend: { labels: { color: "#394354", usePointStyle: true } },
+            tooltip: { callbacks: {
+                title: (items) => items.length ? new Date(items[0].label + "T00:00:00").toLocaleDateString() : "",
+                label: (item) => `${item.dataset.label}: ${item.raw == null ? "Unavailable" : item.raw.toLocaleString(undefined, { style: "currency", currency: "USD" })}`
+            } }
+        },
+        scales: {
+            y: { title: { display: true, text: "Historical price" }, ticks: { callback: (value) => Number(value).toLocaleString(undefined, { style: "currency", currency: "USD" }) } },
+            x: { title: { display: true, text: "Date" }, ticks: { maxRotation: 45, minRotation: 30, maxTicksLimit: 12 } }
+        }
+    }
 });
 </script>
 {% endif %}

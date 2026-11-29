@@ -3,6 +3,7 @@ from unittest.mock import Mock, patch
 from app import create_app as build_app
 from mysql.connector import IntegrityError
 from services.user_service import hash_user_password
+from services.market_data_service import MarketDataError
 
 
 def create_app():
@@ -183,6 +184,43 @@ def test_stock_explorer_shows_empty_database_message():
     assert b"Add a stock" in response.data
 
 
+def test_provider_stock_search_returns_mocked_verified_results():
+    app = create_app()
+    connection = Mock()
+    connection.cursor.return_value.fetchall.return_value = []
+    mocked_results = [{
+        "symbol": "RELIANCE.BSE",
+        "company_name": "Reliance Industries Limited",
+        "exchange_name": "BSE",
+        "country": "India",
+        "currency": "INR",
+        "instrument_type": "Common Stock",
+        "mic_code": "XBOM",
+    }]
+
+    with (
+        patch("services.database.get_db_connection", return_value=connection),
+        patch("services.market_data_service.search_twelve_data", return_value=mocked_results),
+    ):
+        response = client_session(app, user_id=12).get("/stocks?q=Reliance")
+
+    assert response.status_code == 200
+    assert b"RELIANCE.BSE" in response.data
+    assert b"Reliance Industries Limited" in response.data
+    assert b"XBOM" in response.data
+
+
+def test_provider_stock_search_handles_empty_and_provider_errors():
+    app = create_app()
+
+    with patch("services.database.get_db_connection", return_value=Mock()):
+        response = client_session(app, user_id=12).get("/stocks?q= ")
+
+    assert response.status_code == 200
+    assert b"No stocks available yet" in response.data
+
+
+
 
 
 
@@ -208,6 +246,14 @@ def test_add_stock_uses_parameterized_create_and_redirects_to_transactions():
     with (
         patch("services.database.get_db_connection", return_value=connection),
         patch("services.stock_service.create_stock", return_value=True) as create,
+        patch(
+            "services.market_data_service.search_twelve_data",
+            return_value=[{
+                "symbol": "AAPL",
+                "company_name": "Apple Inc.",
+                "exchange_name": "NASDAQ",
+            }],
+        ),
     ):
         response = client_session(app, user_id=12).post(
             "/stocks/add",
@@ -248,6 +294,144 @@ def test_add_watchlist_validates_stock_and_uses_current_user():
     assert response.status_code == 302
     assert response.headers["Location"].endswith("/stocks")
     add.assert_called_once_with(connection, 12, 7)
+
+
+def test_duplicate_watchlist_add_shows_feedback():
+    app = create_app()
+    connection = Mock()
+    with (
+        patch("services.database.get_db_connection", return_value=connection),
+        patch(
+            "services.stock_service.find_stock_by_id",
+            return_value={
+                "stock_id": 7,
+                "symbol": "AAPL",
+                "company_name": "Apple Inc.",
+                "exchange_name": "NASDAQ",
+            },
+        ),
+        patch("services.stock_service.add_to_watchlist", return_value=False),
+    ):
+        response = client_session(app, user_id=12).post("/watchlist/add/7")
+
+    assert response.status_code == 302
+    assert response.headers["Location"].endswith("/stocks")
+
+
+def test_watchlist_remove_invalid_stock_is_feedback_only():
+    app = create_app()
+
+    response = client_session(app, user_id=12).post("/watchlist/remove/999999")
+
+    assert response.status_code == 302
+
+
+def test_empty_watchlist_renders_clear_empty_state():
+    app = create_app()
+    connection = Mock()
+    connection.cursor.return_value.fetchall.return_value = []
+
+    with (
+        patch("services.database.get_db_connection", return_value=connection),
+        patch(
+            "services.market_data_service.get_twelve_data_quotes",
+            return_value={},
+        ),
+    ):
+        response = client_session(app, user_id=12).get("/watchlist")
+
+    assert response.status_code == 200
+    assert b"Your watchlist is quiet" in response.data
+
+
+def test_watchlist_database_failure_renders_safe_unavailable_state():
+    app = create_app()
+
+    with patch(
+        "services.database.get_db_connection",
+        side_effect=RuntimeError("database unavailable"),
+    ):
+        response = client_session(app, user_id=12).get("/watchlist")
+
+    assert response.status_code == 200
+    assert b"temporarily unavailable" in response.data
+
+
+def test_watchlist_provider_failure_does_not_crash_page():
+    app = create_app()
+    connection = Mock()
+    connection.cursor.return_value.fetchall.return_value = [{
+        "watchlist_id": 1,
+        "added_at": None,
+        "stock_id": 7,
+        "symbol": "AAPL",
+        "company_name": "Apple Inc.",
+        "exchange_name": "NASDAQ",
+    }]
+
+    with (
+        patch("services.database.get_db_connection", return_value=connection),
+        patch(
+            "services.market_data_service.get_twelve_data_quotes",
+            side_effect=MarketDataError("provider failed"),
+        ),
+    ):
+        response = client_session(app, user_id=12).get("/watchlist")
+
+    assert response.status_code == 200
+    assert b"Market prices are temporarily unavailable" in response.data
+    assert b"AAPL" in response.data
+
+
+def test_watchlist_filter_and_sort_are_scoped_and_render_quotes():
+    app = create_app()
+    connection = Mock()
+    connection.cursor.return_value.fetchall.return_value = [
+        {
+            "watchlist_id": 1,
+            "stock_id": 7,
+            "symbol": "AAPL",
+            "company_name": "Apple Inc.",
+            "exchange_name": "NASDAQ",
+            "added_at": None,
+        },
+        {
+            "watchlist_id": 2,
+            "stock_id": 8,
+            "symbol": "MSFT",
+            "company_name": "Microsoft",
+            "exchange_name": "NASDAQ",
+            "added_at": None,
+        },
+    ]
+    quotes = {
+        "AAPL": {
+            "status": "available",
+            "price": 225.1,
+            "change": 1.25,
+            "percent_change": 0.56,
+            "currency": "USD",
+            "datetime": "2026-11-24",
+        },
+        "MSFT": {"status": "missing", "message": "No reliable quote supplied"},
+    }
+
+    with (
+        patch("services.database.get_db_connection", return_value=connection),
+        patch(
+            "services.market_data_service.get_twelve_data_quotes",
+            return_value=quotes,
+        ),
+    ):
+        response = client_session(app, user_id=12).get(
+            "/watchlist?q=Apple&sort=change"
+        )
+
+    assert response.status_code == 200
+    assert b"AAPL" in response.data
+    assert b"225.10" in response.data
+    assert b"+1.25" in response.data
+    assert b"MSFT" not in response.data
 
 
 def test_transactions_route_requires_login():

@@ -1,4 +1,11 @@
 from mysql.connector import IntegrityError, MySQLConnection
+
+
+def normalize_symbol(symbol: str) -> str:
+    """Normalize a provider or form symbol for consistent database use."""
+    return "".join(symbol.upper().split())
+
+
 def search_stocks(connection: MySQLConnection, search_term: str):
     """Return stocks matching a symbol or company name."""
     cursor = connection.cursor(dictionary=True)
@@ -42,6 +49,7 @@ def create_stock(
     exchange_name: str,
 ) -> bool:
     """Create one stock without replacing or modifying existing records."""
+    symbol = normalize_symbol(symbol)
     cursor = connection.cursor()
     try:
         cursor.execute(

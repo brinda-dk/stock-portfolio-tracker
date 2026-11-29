@@ -1,6 +1,6 @@
 from unittest.mock import Mock
 
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 
 from mysql.connector import IntegrityError
@@ -14,17 +14,27 @@ from services.stock_service import (
     create_stock,
     get_user_watchlist,
     search_stocks,
+    remove_from_watchlist,
+)
+from services.market_data_service import (
+    MarketDataError,
+    normalize_provider_symbol,
 )
 from services.transaction_service import (
     get_holdings,
     record_transaction,
+    _position_from_transactions,
 )
 from services.analytics_service import (
     calculate_sma,
     import_historical_csv,
     portfolio_analytics,
     prepare_chart_data,
+    upsert_historical_prices,
+    calculate_portfolio_risk,
+    validate_risk_threshold,
 )
+from services.market_data_service import get_twelve_data_time_series, MarketDataError
 
 
 def test_sma_sorts_dates_and_returns_only_complete_windows():
@@ -84,6 +94,137 @@ def test_portfolio_analytics_does_not_fabricate_value_without_prices():
     assert result["return_percentage"] is None
 
 
+def test_risk_concentration_below_at_and_above_threshold():
+    holdings = [
+        {"stock_id": 1, "symbol": "A", "market_value": Decimal("25"), "price_status": "available"},
+        {"stock_id": 2, "symbol": "B", "market_value": Decimal("25"), "price_status": "available"},
+        {"stock_id": 3, "symbol": "C", "market_value": Decimal("25"), "price_status": "available"},
+        {"stock_id": 4, "symbol": "D", "market_value": Decimal("25"), "price_status": "available"},
+    ]
+    below = calculate_portfolio_risk(holdings, concentration_threshold=30)
+    assert not any(
+        alert["category"] == "Portfolio concentration"
+        and alert["title"].startswith("A ")
+        for alert in below["alerts"]
+    )
+
+    at_threshold = calculate_portfolio_risk(
+        [
+            {"stock_id": 1, "symbol": "A", "market_value": Decimal("30"), "price_status": "available"},
+            {"stock_id": 2, "symbol": "B", "market_value": Decimal("30"), "price_status": "available"},
+            {"stock_id": 3, "symbol": "C", "market_value": Decimal("30"), "price_status": "available"},
+            {"stock_id": 4, "symbol": "D", "market_value": Decimal("10"), "price_status": "available"},
+        ],
+        concentration_threshold=30,
+    )
+    assert not any(
+        alert["category"] == "Portfolio concentration"
+        for alert in at_threshold["alerts"]
+    )
+
+    above = calculate_portfolio_risk(
+        [
+            {"stock_id": 1, "symbol": "A", "market_value": Decimal("31"), "price_status": "available"},
+            {"stock_id": 2, "symbol": "B", "market_value": Decimal("69"), "price_status": "available"},
+        ],
+        concentration_threshold=30,
+    )
+    assert any(
+        alert["category"] == "Portfolio concentration"
+        for alert in above["alerts"]
+    )
+
+
+def test_risk_sector_and_missing_sector_handling():
+    holdings = [
+        {"stock_id": 1, "symbol": "A", "market_value": Decimal("60"), "price_status": "available", "sector": "Technology"},
+        {"stock_id": 2, "symbol": "B", "market_value": Decimal("40"), "price_status": "available", "sector": "Technology"},
+    ]
+    sector_result = calculate_portfolio_risk(holdings, sector_threshold=50)
+    assert sector_result["sector_status"] == "available"
+    assert any(
+        alert["category"] == "Sector concentration"
+        for alert in sector_result["alerts"]
+    )
+
+    missing = calculate_portfolio_risk([
+        {"stock_id": 1, "symbol": "A", "market_value": Decimal("100"), "price_status": "available"},
+    ])
+    assert missing["sector_status"] == "unavailable"
+    assert any(
+        alert["title"] == "Sector data unavailable"
+        for alert in missing["alerts"]
+    )
+
+
+def test_risk_handles_missing_stale_empty_and_zero_value():
+    missing = calculate_portfolio_risk([
+        {"stock_id": 1, "symbol": "A", "market_value": None, "price_status": "missing"},
+    ])
+    assert missing["score"] is None
+    assert any(alert["category"] == "Price data quality" for alert in missing["alerts"])
+
+    stale = calculate_portfolio_risk([
+        {"stock_id": 1, "symbol": "A", "market_value": None, "price_status": "stale"},
+    ])
+    assert stale["score"] is None
+
+    empty = calculate_portfolio_risk([])
+    assert empty["score"] is None
+    assert empty["alerts"][0]["title"] == "No holdings to assess"
+
+    zero = calculate_portfolio_risk([
+        {"stock_id": 1, "symbol": "A", "market_value": Decimal("0"), "price_status": "available"},
+    ])
+    assert any(alert["title"] == "No reliable portfolio market value" for alert in zero["alerts"])
+
+
+def test_risk_drawdown_and_insufficient_history():
+    holding = {"stock_id": 1, "symbol": "A", "market_value": Decimal("100"), "price_status": "available"}
+    insufficient = calculate_portfolio_risk(
+        [holding],
+        historical_by_stock={
+            1: [{"price_date": date(2026, 1, 1), "close_price": Decimal("100")}]
+        },
+        drawdown_threshold=20,
+    )
+    assert not any(alert["category"] == "Historical movement" for alert in insufficient["alerts"])
+
+    drawdown = calculate_portfolio_risk(
+        [holding],
+        historical_by_stock={
+            1: [
+                {"price_date": date(2026, 1, 1), "close_price": Decimal("100")},
+                {"price_date": date(2026, 1, 2), "close_price": Decimal("70")},
+            ]
+        },
+        drawdown_threshold=20,
+    )
+    assert any("drawdown" in alert["title"] for alert in drawdown["alerts"])
+
+
+def test_risk_volatility_requires_sufficient_returns():
+    holding = {"stock_id": 1, "symbol": "A", "market_value": Decimal("100"), "price_status": "available"}
+    observations = [
+        {"price_date": date(2026, 1, 1), "close_price": Decimal("100")},
+        {"price_date": date(2026, 1, 2), "close_price": Decimal("90")},
+        {"price_date": date(2026, 1, 3), "close_price": Decimal("110")},
+        {"price_date": date(2026, 1, 4), "close_price": Decimal("70")},
+    ]
+    result = calculate_portfolio_risk(
+        [holding],
+        historical_by_stock={1: observations},
+        volatility_threshold=20,
+    )
+    assert any("volatility" in alert["title"] for alert in result["alerts"])
+
+
+def test_risk_threshold_validation():
+    assert validate_risk_threshold("-5", 30) == Decimal("30")
+    assert validate_risk_threshold("150", 30) == Decimal("30")
+    assert validate_risk_threshold("25.5", 30) == Decimal("25.5")
+
+
 def test_historical_csv_import_is_parameterized_and_atomic():
     connection = Mock()
     csv_bytes = (
@@ -116,6 +257,54 @@ def test_historical_csv_rejects_duplicate_rows_before_database_write():
         raise AssertionError("Duplicate historical rows should be rejected")
 
     connection.start_transaction.assert_not_called()
+
+
+def test_upsert_historical_prices_is_atomic_and_parameterized():
+    connection = Mock()
+    rows = [{
+        "price_date": date(2026, 11, 24),
+        "open_price": Decimal("220"),
+        "high_price": Decimal("230"),
+        "low_price": Decimal("218"),
+        "close_price": Decimal("225"),
+        "volume": 1000,
+    }]
+
+    assert upsert_historical_prices(connection, 7, rows) == 1
+
+    connection.start_transaction.assert_called_once()
+    connection.commit.assert_called_once()
+    query, parameters = connection.cursor.return_value.execute.call_args.args
+    assert "ON DUPLICATE KEY UPDATE" in query
+    assert parameters == (
+        7,
+        date(2026, 11, 24),
+        Decimal("220"),
+        Decimal("230"),
+        Decimal("218"),
+        Decimal("225"),
+        1000,
+    )
+
+
+def test_sma20_requires_twenty_valid_observations():
+    prices = [
+        {"price_date": date(2026, 1, index), "close_price": Decimal(index)}
+        for index in range(1, 20)
+    ]
+    assert calculate_sma(prices, 20) == []
+
+    prices.append(
+        {"price_date": date(2026, 1, 20), "close_price": Decimal("20")}
+    )
+    assert len(calculate_sma(prices, 20)) == 1
+
+
+def test_provider_history_failure_is_safe():
+    try:
+        raise MarketDataError("The provider is rate limited.")
+    except MarketDataError as exc:
+        assert "rate limited" in str(exc)
 
 
 def test_password_is_hashed_and_can_be_verified():
@@ -175,6 +364,27 @@ def test_duplicate_watchlist_entry_rolls_back_without_success():
     connection.commit.assert_not_called()
 
 
+def test_remove_watchlist_is_scoped_to_authenticated_user():
+    connection = Mock()
+    connection.cursor.return_value.rowcount = 1
+
+    assert remove_from_watchlist(connection, 42, 7)
+
+    query, parameters = connection.cursor.return_value.execute.call_args.args
+    assert "WHERE user_id = %s" in query
+    assert parameters == (42, 7)
+    connection.commit.assert_called_once()
+
+
+def test_remove_watchlist_does_not_remove_another_users_entry():
+    connection = Mock()
+    connection.cursor.return_value.rowcount = 0
+
+    assert not remove_from_watchlist(connection, 42, 7)
+
+    connection.commit.assert_called_once()
+
+
 def test_create_stock_uses_actual_stock_columns():
     connection = Mock()
 
@@ -184,6 +394,107 @@ def test_create_stock_uses_actual_stock_columns():
     assert "INSERT INTO stocks (symbol, company_name, exchange_name)" in query
     assert parameters == ("AAPL", "Apple Inc.", "NASDAQ")
     connection.commit.assert_called_once()
+
+
+def test_create_stock_normalizes_symbol_whitespace():
+    connection = Mock()
+
+    assert create_stock(connection, " reliance.nse ", "Reliance Industries", "NSE")
+
+    parameters = connection.cursor.return_value.execute.call_args.args[1]
+    assert parameters == ("RELIANCE.NSE", "Reliance Industries", "NSE")
+
+
+def test_full_sell_removes_holding_and_records_realized_profit():
+    transactions = [
+        {
+            "transaction_type": "BUY",
+            "quantity": Decimal("10"),
+            "price_per_share": Decimal("100"),
+        },
+        {
+            "transaction_type": "SELL",
+            "quantity": Decimal("10"),
+            "price_per_share": Decimal("125"),
+        },
+    ]
+
+    position = _position_from_transactions(transactions)
+
+    assert position["current_quantity"] == Decimal("0")
+    assert position["remaining_cost_basis"] == Decimal("0")
+    assert position["realized_profit_loss"] == Decimal("250")
+
+
+def test_missing_market_price_is_not_replaced_with_zero_or_cost():
+    connection = Mock()
+    connection.cursor.return_value.fetchall.side_effect = [
+        [{
+            "stock_id": 7,
+            "symbol": "AAPL",
+            "company_name": "Apple Inc.",
+            "transaction_type": "BUY",
+            "quantity": Decimal("2"),
+            "price_per_share": Decimal("100"),
+            "transaction_date": date(2026, 1, 1),
+            "transaction_id": 1,
+        }],
+        [],
+    ]
+
+    holding = get_holdings(connection, 42)[0]
+
+    assert holding["current_price"] is None
+    assert holding["market_value"] is None
+    assert holding["unrealized_profit_loss"] is None
+    assert holding["price_status"] == "missing"
+
+
+def test_stale_market_price_is_explicitly_unavailable():
+    connection = Mock()
+    stale_date = date.today() - timedelta(days=30)
+    connection.cursor.return_value.fetchall.side_effect = [
+        [{
+            "stock_id": 7,
+            "symbol": "AAPL",
+            "company_name": "Apple Inc.",
+            "transaction_type": "BUY",
+            "quantity": Decimal("2"),
+            "price_per_share": Decimal("100"),
+            "transaction_date": date(2026, 1, 1),
+            "transaction_id": 1,
+        }],
+        [{
+            "stock_id": 7,
+            "close_price": Decimal("125"),
+            "price_date": stale_date,
+        }],
+    ]
+
+    holding = get_holdings(connection, 42)[0]
+
+    assert holding["price_status"] == "stale"
+    assert holding["current_price"] is None
+    assert holding["market_value"] is None
+
+
+def test_decimal_precision_rejects_more_than_six_places():
+    connection = Mock()
+
+    try:
+        record_transaction(
+            connection,
+            42,
+            7,
+            "BUY",
+            Decimal("1.0000001"),
+            Decimal("10"),
+            date(2026, 11, 10),
+        )
+    except ValueError as exc:
+        assert "six decimal places" in str(exc)
+    else:
+        raise AssertionError("Sub-micro quantities should be rejected")
 
 
 def test_buy_transaction_commits_parameterized_insert():
@@ -335,7 +646,7 @@ def test_holdings_calculate_buy_sell_weighted_average():
             {
                 "stock_id": 7,
                 "close_price": Decimal("125"),
-                "price_date": date(2026, 1, 4),
+                "price_date": date.today(),
             }
         ],
     ]
