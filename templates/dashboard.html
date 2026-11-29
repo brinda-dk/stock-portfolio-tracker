@@ -19,10 +19,10 @@
         {% endif %}
 
         <section class="metric-grid" aria-label="Portfolio summary">
-            <div class="metric-card"><span class="metric-label">Portfolio value</span><strong>{{ "${:,.2f}".format(total_value) if total_value is not none else "—" }}</strong><small>{{ "Latest available USD prices" if total_value is not none else "Price unavailable" }}</small></div>
-            <div class="metric-card"><span class="metric-label">Remaining cost basis</span><strong>{{ "${:,.2f}".format(total_cost) }}</strong><small>Weighted-average method</small></div>
-            <div class="metric-card"><span class="metric-label">Unrealized P/L</span><strong>{{ "${:,.2f}".format(unrealized) if unrealized is not none else "—" }}</strong><small>{{ "Based on latest close" if unrealized is not none else "Price unavailable" }}</small></div>
-            <div class="metric-card"><span class="metric-label">Realized P/L</span><strong>${{ "{:,.2f}".format(realized) }}</strong><small>Weighted-average method</small></div>
+            <div class="metric-card"><span class="metric-label">Portfolio value</span><strong>{{ analytics.currency ~ " " ~ "{:,.2f}".format(total_value) if analytics.currency and total_value is not none else "—" }}</strong><small>{{ "Latest available " ~ analytics.currency ~ " prices" if analytics.currency and total_value is not none else "Price unavailable or currencies cannot be combined" }}</small></div>
+            <div class="metric-card"><span class="metric-label">Remaining cost basis</span><strong>{{ analytics.currency ~ " " ~ "{:,.2f}".format(total_cost) if analytics.currency and total_cost is not none else "—" }}</strong><small>{{ "Weighted-average method (" ~ analytics.currency ~ ")" if analytics.currency and total_cost is not none else "Mixed or unknown currencies are not combined" }}</small></div>
+            <div class="metric-card"><span class="metric-label">Unrealized P/L</span><strong>{{ analytics.currency ~ " " ~ "{:,.2f}".format(unrealized) if analytics.currency and unrealized is not none else "—" }}</strong><small>{{ "Based on latest close" if analytics.currency and unrealized is not none else "Price or currency unavailable" }}</small></div>
+            <div class="metric-card"><span class="metric-label">Realized P/L</span><strong>{{ analytics.currency ~ " " ~ "{:,.2f}".format(realized) if analytics.currency and realized is not none else "—" }}</strong><small>{{ "Weighted-average method (" ~ analytics.currency ~ ")" if analytics.currency and realized is not none else "Mixed or unknown currencies are not combined" }}</small></div>
         </section>
 
         <section class="panel-card risk-alerts-panel" aria-labelledby="risk-alerts-heading">
@@ -56,9 +56,74 @@
         </section>
 
         <section class="dashboard-grid">
-            <div class="panel-card performance-panel">
+            <div class="panel-card performance-panel chart-panel">
                 <div class="panel-heading"><div><p class="eyebrow">PERFORMANCE</p><h2>Portfolio performance</h2></div><span class="panel-period">Since inception</span></div>
-                <div class="empty-chart"><div class="chart-line"></div><p>Your performance curve will appear here once you add holdings.</p></div>
+                {% if performance_chart_data.charts %}
+                    <p class="form-note">Reconstructed from dated buy/sell transactions and exact-date stored closing prices. Each currency is shown separately; missing prices are not estimated.</p>
+                    {% if performance_chart_data.message %}
+                        <p class="alert alert-warning" role="status">{{ performance_chart_data.message }}</p>
+                    {% endif %}
+                    {% set chart_state = namespace(has_data=false) %}
+                    {% for portfolio_chart in performance_chart_data.charts %}
+                        <div class="performance-currency-chart">
+                            <h3>{{ portfolio_chart.currency }} performance</h3>
+                            {% if portfolio_chart.datasets %}
+                                {% set chart_state.has_data = true %}
+                                <canvas id="portfolio-performance-chart-{{ loop.index0 }}" aria-label="Historical portfolio value in {{ portfolio_chart.currency }}"></canvas>
+                            {% else %}
+                                <p class="form-note">{{ portfolio_chart.message }}</p>
+                            {% endif %}
+                        </div>
+                    {% endfor %}
+                    <a class="quiet-action" href="{{ url_for('historical_prices') }}">Open price history <span>→</span></a>
+                    {% if chart_state.has_data %}
+                        <p id="portfolio-chart-unavailable" class="alert alert-warning mt-3" role="status" hidden>The chart library could not be loaded.</p>
+                        <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+                        <script id="portfolio-performance-data" type="application/json">{{ performance_chart_data.charts|tojson }}</script>
+                        <script>
+                        const portfolioCharts = JSON.parse(document.getElementById("portfolio-performance-data").textContent);
+                        if (typeof Chart === "undefined") {
+                            document.querySelectorAll("canvas[id^='portfolio-performance-chart-']").forEach((canvas) => {
+                                canvas.hidden = true;
+                            });
+                            document.getElementById("portfolio-chart-unavailable").hidden = false;
+                        } else {
+                            portfolioCharts.forEach((portfolioData, index) => {
+                                if (!portfolioData.datasets.length) return;
+                                const portfolioCanvas = document.getElementById(`portfolio-performance-chart-${index}`);
+                                new Chart(portfolioCanvas, {
+                                    type: "line",
+                                    data: {
+                                        labels: portfolioData.labels,
+                                        datasets: portfolioData.datasets.map((dataset) => ({
+                                            ...dataset,
+                                            borderColor: "#8f6e32",
+                                            backgroundColor: "rgba(143, 110, 50, 0.12)",
+                                            fill: true,
+                                            pointRadius: 2,
+                                            spanGaps: false,
+                                            tension: 0.2
+                                        }))
+                                    },
+                                    options: {
+                                        responsive: true,
+                                        maintainAspectRatio: false,
+                                        interaction: { mode: "index", intersect: false },
+                                        plugins: { legend: { labels: { color: "#394354" } } },
+                                        scales: {
+                                            y: { title: { display: true, text: `Portfolio value (${portfolioData.currency})` } },
+                                            x: { title: { display: true, text: "Date" }, ticks: { maxRotation: 45, minRotation: 30, maxTicksLimit: 12 } }
+                                        }
+                                    }
+                                });
+                            });
+                        }
+                        </script>
+                    {% endif %}
+                {% else %}
+                    <p class="form-note" id="portfolio-performance-empty">{{ performance_chart_data.message }}</p>
+                    <a class="quiet-action" href="{{ url_for('historical_prices') }}">Open price history <span>→</span></a>
+                {% endif %}
             </div>
             <div class="panel-card">
                 <div class="panel-heading"><div><p class="eyebrow">NEXT STEP</p><h2>Build your view</h2></div></div>
@@ -77,24 +142,24 @@
                                 <tr>
                                     <td><span class="stock-symbol">{{ holding.symbol }}</span><small>{{ holding.company_name }}</small></td>
                                     <td>{{ "{:,.6f}".format(holding.current_quantity) }}</td>
-                                    <td>${{ "{:,.2f}".format(holding.average_cost) }}</td>
-                                    <td>${{ "{:,.2f}".format(holding.remaining_cost_basis) }}</td>
+                                    <td>{{ holding.currency or "Unit unknown" }} {{ "{:,.2f}".format(holding.average_cost) }}</td>
+                                    <td>{{ holding.currency or "Unit unknown" }} {{ "{:,.2f}".format(holding.remaining_cost_basis) }}</td>
                                     <td>
                                         {% if holding.price_status == "available" %}
-                                            ${{ "{:,.2f}".format(holding.current_price) }}
+                                            {{ holding.price_currency or holding.currency or "Unit unknown" }} {{ "{:,.2f}".format(holding.current_price) }}
                                             <small>{% if holding.price_source == "provider" %}Latest provider quote{% elif holding.price_date %}{{ holding.price_date.strftime("%d %b %Y") }}{% endif %}</small>
                                         {% elif holding.price_status == "stale" %}
                                             Price stale
                                             <small>Latest: {{ holding.price_date.strftime("%d %b %Y") }}</small>
                                         {% elif holding.price_status == "unsupported_currency" %}
-                                            Non-USD quote unavailable
-                                            <small>{{ holding.price_currency or "Currency not provided" }} is not included in USD totals</small>
+                                            Currency mismatch or unknown
+                                            <small>Quote {{ holding.price_currency or "unit unavailable" }} cannot be compared safely with the transaction basis</small>
                                         {% else %}
                                             Price unavailable
                                         {% endif %}
                                     </td>
-                                    <td>{{ "${:,.2f}".format(holding.market_value) if holding.market_value is not none else "—" }}</td>
-                                    <td>{{ "${:,.2f}".format(holding.unrealized_profit_loss) if holding.unrealized_profit_loss is not none else "—" }}</td>
+                                    <td>{{ (holding.price_currency or holding.currency or "Unit unknown") ~ " " ~ "{:,.2f}".format(holding.market_value) if holding.market_value is not none else "—" }}</td>
+                                    <td>{{ (holding.price_currency or holding.currency or "Unit unknown") ~ " " ~ "{:,.2f}".format(holding.unrealized_profit_loss) if holding.unrealized_profit_loss is not none else "—" }}</td>
                                     <td>{{ "{:,.2f}".format(holding.return_percentage) ~ "%" if holding.return_percentage is not none else "—" }}</td>
                                 </tr>
                             {% endfor %}

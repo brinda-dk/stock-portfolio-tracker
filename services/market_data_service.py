@@ -277,6 +277,7 @@ def get_twelve_data_time_series(
     end_date=None,
     api_key: str | None = None,
     timeout=None,
+    exchange: str | None = None,
 ):
     """Fetch provider OHLCV history and normalize it for the existing schema."""
     try:
@@ -302,8 +303,10 @@ def get_twelve_data_time_series(
             "Historical data is not configured. Add TWELVE_DATA_API_KEY to the local .env file."
         )
 
+    exchange = exchange.strip() if exchange else ""
     cache_key = (
         symbol,
+        exchange,
         start_date.isoformat() if start_date else "",
         end_date.isoformat() if end_date else "",
     )
@@ -318,6 +321,8 @@ def get_twelve_data_time_series(
         "outputsize": str(DEFAULT_HISTORY_OUTPUTSIZE),
         "apikey": api_key,
     }
+    if exchange:
+        parameters["exchange"] = exchange
     if start_date:
         parameters["start_date"] = start_date.isoformat()
     if end_date:
@@ -334,6 +339,12 @@ def get_twelve_data_time_series(
         with urlopen(request, timeout=timeout) as response:
             payload = json.loads(response.read().decode("utf-8"))
     except HTTPError as exc:
+        error_body = exc.read().decode("utf-8", errors="replace")
+        for credential in {api_key, quote(api_key, safe="")}:
+            if credential:
+                error_body = error_body.replace(credential, "[REDACTED]")
+        print("TWELVE DATA HTTP STATUS:", exc.code, flush=True)
+        print("TWELVE DATA ERROR BODY:", error_body, flush=True)
         if exc.code == 429:
             raise MarketDataError("The provider is rate limited. Please try again shortly.") from exc
         if exc.code in {401, 403}:
@@ -348,6 +359,7 @@ def get_twelve_data_time_series(
     except (json.JSONDecodeError, UnicodeDecodeError):
         raise MarketDataError("The provider returned an unreadable response.")
 
+    print("TWELVE DATA RAW RESPONSE:", payload, flush=True)
     if not isinstance(payload, dict):
         raise MarketDataError("The provider returned an unexpected response.")
     if payload.get("status") == "error":

@@ -30,7 +30,7 @@
                             <select id="stock_id" name="stock_id" required>
                                 <option value="">Select a stock</option>
                                 {% for stock in stocks %}
-                                    <option value="{{ stock.stock_id }}" data-search="{{ stock.symbol }} {{ stock.company_name }} {{ stock.exchange_name }}">{{ stock.symbol }} — {{ stock.company_name }} ({{ stock.exchange_name }})</option>
+                                    <option value="{{ stock.stock_id }}" data-search="{{ stock.symbol }} {{ stock.company_name }} {{ stock.exchange_name }}" data-currency="{{ stock.currency or '' }}">{{ stock.symbol }} — {{ stock.company_name }} ({{ stock.exchange_name }})</option>
                                 {% endfor %}
                             </select>
                             <small class="field-help" id="stock-filter-status">{{ stocks|length }} stock{{ "" if stocks|length == 1 else "s" }} available</small>
@@ -47,7 +47,7 @@
                             <input id="quantity" name="quantity" type="number" min="0.000001" step="0.000001" required placeholder="0.000000">
                         </div>
                         <div class="field-group">
-                            <label for="price_per_share">Price per share</label>
+                            <label for="price_per_share">Price per share (exchange currency when known)</label>
                             <input id="price_per_share" name="price_per_share" type="number" min="0.000001" step="0.000001" required placeholder="0.00">
                         </div>
                     </div>
@@ -56,7 +56,7 @@
                         <input id="transaction_date" name="transaction_date" type="date" value="{{ today }}" required>
                     </div>
                     <div class="transaction-summary" aria-live="polite">
-                        <span>Estimated transaction value</span>
+                        <span>Estimated transaction value (exchange currency when known)</span>
                         <strong id="transaction-total">—</strong>
                     </div>
                     <p class="form-note">Holdings use weighted-average cost. Partial sales remove the proportional cost basis and realized P/L equals sale proceeds minus that cost.</p>
@@ -75,6 +75,7 @@
 
         <section class="panel-card history-panel">
             <div class="panel-heading"><div><p class="eyebrow">AUDIT TRAIL</p><h2>Transaction history</h2></div></div>
+            <p class="form-note">The database does not store a transaction currency. A unit is shown only when the stock's exchange is recognized; transaction amounts are not converted.</p>
             <form class="history-filters" method="get">
                 <select name="stock_id" aria-label="Filter by stock">
                     <option value="">All stocks</option>
@@ -98,10 +99,20 @@
                                 <tr>
                                     <td><span class="stock-symbol">{{ item.symbol }}</span><small>{{ item.company_name }}</small></td>
                                     <td><span class="transaction-badge {{ item.transaction_type|lower }}">{{ item.transaction_type }}</span></td>
-                                    <td>{{ "{:,.6f}".format(item.quantity) }}</td>
-                                    <td>${{ "{:,.2f}".format(item.price_per_share) }}</td>
-                                    <td class="muted-cell">{{ item.transaction_date.strftime("%d %b %Y") }}</td>
-                                    <td class="text-end">${{ "{:,.2f}".format(item.quantity * item.price_per_share) }}</td>
+                                    <td>{{ "{:,.6f}".format(item.quantity) if item.get("quantity") is not none else "—" }}</td>
+                                    <td>
+                                        {% if item.get("price_per_share") is not none %}
+                                            <small>{{ item.currency or "Unit unknown" }}</small>
+                                            {{ "{:,.2f}".format(item.price_per_share) }}
+                                        {% else %}—{% endif %}
+                                    </td>
+                                    <td class="muted-cell">{{ item.transaction_date.strftime("%d %b %Y") if item.get("transaction_date") else "—" }}</td>
+                                    <td class="text-end">
+                                        {% if item.get("quantity") is not none and item.get("price_per_share") is not none %}
+                                            <small>{{ item.currency or "Unit unknown" }}</small>
+                                            {{ "{:,.2f}".format(item.quantity * item.price_per_share) }}
+                                        {% else %}—{% endif %}
+                                    </td>
                                 </tr>
                             {% endfor %}
                         </tbody>

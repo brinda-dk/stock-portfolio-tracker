@@ -140,14 +140,17 @@ rejects malformed rows, invalid stock IDs, duplicate rows, and existing
 `(stock_id, price_date)` records. A failed import is rolled back.
 
 SMA20 and SMA50 are calculated only when enough valid observations exist. They
-describe historical prices and are not predictions. Current portfolio value and
-unrealized P/L use available USD provider quotes, with reliable stored closing
-prices as a fallback; purchase prices are never treated as market prices.
-Quotes in other
-currencies remain visible on the watchlist but are excluded from USD portfolio
-totals because the existing schema does not record currency. Historical chart
-values are shown in provider/CSV units because `historical_prices` has no currency
-column. Provider failures show unavailable-data messages; no prices are fabricated.
+describe historical prices and are not predictions. The schema does not store a
+transaction currency. Recognized exchange names provide a display unit (for
+example, NSE as INR and NASDAQ as USD); unknown exchange values remain unlabelled,
+and transaction values are never converted. Portfolio totals are withheld when
+currencies are mixed or unknown. Performance charts are shown separately for each
+recognized currency; transactions with unknown currencies are excluded and flagged.
+Each chart reconstructs open shares from that user's dated transactions and uses
+only stored closing prices on the exact same dates; gaps are not estimated.
+Historical chart values are shown in provider/CSV units because
+`historical_prices` has no currency column. Provider failures show unavailable-data
+messages; no prices are fabricated.
 
 ## Run tests
 

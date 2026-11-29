@@ -1,7 +1,7 @@
 import csv
 import io
 import math
-from datetime import date
+from datetime import date, datetime
 from collections import defaultdict
 from decimal import Decimal, InvalidOperation
 
@@ -94,6 +94,236 @@ def prepare_analytics_chart_data(holdings, historical_by_stock):
     }
 
 
+def prepare_portfolio_performance_data(transactions, historical_by_stock):
+    """Build separate historical portfolio charts for each currency."""
+    empty = {
+        "charts": [],
+        "message": None,
+    }
+
+    if not transactions:
+        return {
+            **empty,
+            "message": "Record transactions to begin building portfolio performance.",
+        }
+
+    grouped_transactions = defaultdict(list)
+    unknown_currency = False
+
+    for index, transaction in enumerate(transactions):
+        transaction_date = transaction.get("transaction_date")
+
+        if isinstance(transaction_date, str):
+            try:
+                transaction_date = date.fromisoformat(transaction_date)
+            except ValueError:
+                transaction_date = None
+
+        transaction_type = transaction.get("transaction_type")
+        stock_id = transaction.get("stock_id")
+
+        try:
+            quantity = Decimal(str(transaction.get("quantity")))
+        except (InvalidOperation, TypeError, ValueError):
+            quantity = None
+
+        if (
+            transaction_date is None
+            or not isinstance(transaction_date, date)
+            or isinstance(transaction_date, datetime)
+            or not isinstance(stock_id, int)
+            or isinstance(stock_id, bool)
+            or stock_id <= 0
+            or transaction_type not in {"BUY", "SELL"}
+            or quantity is None
+            or not quantity.is_finite()
+            or quantity <= 0
+        ):
+            return {
+                **empty,
+                "message": (
+                    "Portfolio performance cannot be reconstructed because "
+                    "a transaction contains invalid data."
+                ),
+            }
+
+        currency = str(transaction.get("currency") or "").strip().upper()
+
+        if not currency:
+            unknown_currency = True
+            continue
+
+        transaction_id = transaction.get("transaction_id")
+
+        grouped_transactions[currency].append(
+            (
+                transaction_date,
+                transaction_id if isinstance(transaction_id, int) else index,
+                stock_id,
+                transaction_type,
+                quantity,
+            )
+        )
+
+    charts = []
+
+    for currency, currency_transactions in grouped_transactions.items():
+        currency_transactions.sort(key=lambda item: (item[0], item[1]))
+
+        stock_ids = {item[2] for item in currency_transactions}
+        prices_by_stock = {}
+        all_dates = set()
+
+        for stock_id in stock_ids:
+            prices = {}
+
+            for observation in historical_by_stock.get(stock_id, []):
+                price_date = observation.get("price_date")
+
+                if isinstance(price_date, str):
+                    try:
+                        price_date = date.fromisoformat(price_date)
+                    except ValueError:
+                        price_date = None
+
+                try:
+                    close_price = Decimal(
+                        str(observation.get("close_price"))
+                    )
+                except (InvalidOperation, TypeError, ValueError):
+                    continue
+
+                if (
+                    isinstance(price_date, date)
+                    and not isinstance(price_date, datetime)
+                    and close_price.is_finite()
+                    and close_price > 0
+                ):
+                    prices[price_date] = close_price
+                    all_dates.add(price_date)
+
+            prices_by_stock[stock_id] = prices
+
+        chart = {
+            "currency": currency,
+            "labels": [],
+            "datasets": [],
+            "message": None,
+        }
+
+        if not all_dates:
+            chart["message"] = (
+                f"No historical closing prices are stored for the "
+                f"{currency} holdings."
+            )
+            charts.append(chart)
+            continue
+
+        zero = Decimal("0")
+        quantities = defaultdict(lambda: zero)
+        transaction_index = 0
+        labels = []
+        values = []
+        invalid_ledger = False
+
+        for price_date in sorted(all_dates):
+            while (
+                transaction_index < len(currency_transactions)
+                and currency_transactions[transaction_index][0] <= price_date
+            ):
+                (
+                    _,
+                    _,
+                    stock_id,
+                    transaction_type,
+                    quantity,
+                ) = currency_transactions[transaction_index]
+
+                if transaction_type == "BUY":
+                    quantities[stock_id] += quantity
+                elif quantity > quantities[stock_id]:
+                    invalid_ledger = True
+                    break
+                else:
+                    quantities[stock_id] -= quantity
+
+                transaction_index += 1
+
+            if invalid_ledger:
+                break
+
+            open_positions = {
+                stock_id: quantity
+                for stock_id, quantity in quantities.items()
+                if quantity > 0
+            }
+
+            if not open_positions:
+                continue
+
+            labels.append(price_date.isoformat())
+
+            if any(
+                price_date not in prices_by_stock.get(stock_id, {})
+                for stock_id in open_positions
+            ):
+                values.append(None)
+                continue
+
+            portfolio_value = sum(
+                (
+                    quantity * prices_by_stock[stock_id][price_date]
+                    for stock_id, quantity in open_positions.items()
+                ),
+                zero,
+            )
+
+            values.append(float(portfolio_value))
+
+        if invalid_ledger:
+            chart["message"] = (
+                "The transaction history contains a sale before "
+                "sufficient purchases."
+            )
+            charts.append(chart)
+            continue
+
+        complete_valuations = sum(value is not None for value in values)
+
+        if complete_valuations < 2:
+            chart["message"] = (
+                f"Not enough complete {currency} portfolio valuations. "
+                "Check whether historical prices cover your purchase dates "
+                "and all your open holdings."
+            )
+            charts.append(chart)
+            continue
+
+        chart["labels"] = labels
+        chart["datasets"] = [{
+            "label": f"Portfolio value ({currency})",
+            "data": values,
+        }]
+
+        charts.append(chart)
+
+    message = None
+
+    if unknown_currency:
+        message = (
+            "Some transactions have an unknown currency and were excluded "
+            "from the performance charts. Verify their exchange information."
+        )
+
+    if not charts and message is None:
+        message = "No transactions with a recognized currency were found."
+
+    return {
+        "charts": charts,
+        "message": message,
+    }
+
+
 def apply_market_quotes(holdings, quotes, valuation_currency="USD"):
     """Apply reliable provider quotes without combining unlike currencies."""
     updated = []
@@ -102,7 +332,10 @@ def apply_market_quotes(holdings, quotes, valuation_currency="USD"):
         quote = quotes.get(item["symbol"], {})
         currency = str(quote.get("currency") or "").strip().upper()
         if quote.get("status") == "available":
-            if currency != valuation_currency:
+            if (
+                currency != valuation_currency
+                or item.get("currency") != currency
+            ):
                 item.update(
                     current_price=None,
                     price_date=None,
@@ -150,7 +383,9 @@ def apply_market_quotes(holdings, quotes, valuation_currency="USD"):
         item["price_source"] = (
             "historical" if item.get("market_value") is not None else None
         )
-        item["price_currency"] = valuation_currency if item.get("market_value") is not None else None
+        item["price_currency"] = (
+            item.get("currency") if item.get("market_value") is not None else None
+        )
         updated.append(item)
     return updated
 
@@ -339,25 +574,65 @@ def import_historical_csv(connection: MySQLConnection, file_bytes: bytes) -> int
             cursor.close()
 
 
-def portfolio_analytics(holdings):
-    total_invested = sum(
-        (holding["remaining_cost_basis"] for holding in holdings),
-        Decimal("0"),
+def portfolio_analytics(
+    holdings,
+    realized_profit_loss=None,
+    transaction_currencies=None,
+):
+    currencies = {holding.get("currency") for holding in holdings}
+    if transaction_currencies is not None:
+        currencies.update(transaction_currencies)
+    portfolio_currency = (
+        next(iter(currencies))
+        if currencies and None not in currencies and len(currencies) == 1
+        else None
     )
-    realized = sum(
-        (holding["realized_profit_loss"] for holding in holdings),
-        Decimal("0"),
+    has_activity = bool(holdings) or bool(transaction_currencies)
+    currency_consistent = not has_activity or portfolio_currency is not None
+    total_invested = (
+        sum(
+            (holding["remaining_cost_basis"] for holding in holdings),
+            Decimal("0"),
+        )
+        if currency_consistent
+        else None
     )
-    has_complete_prices = bool(holdings) and all(
-        holding["market_value"] is not None for holding in holdings
+    if currency_consistent:
+        realized = (
+            realized_profit_loss
+            if realized_profit_loss is not None
+            else sum(
+                (holding["realized_profit_loss"] for holding in holdings),
+                Decimal("0"),
+            )
+        )
+    else:
+        realized = None
+    has_complete_prices = (
+        bool(holdings)
+        and portfolio_currency is not None
+        and all(
+            holding["market_value"] is not None
+            and (holding.get("price_currency") or portfolio_currency)
+            == portfolio_currency
+            for holding in holdings
+        )
     )
     current_value = (
         sum((holding["market_value"] for holding in holdings), Decimal("0"))
         if has_complete_prices
         else None
     )
-    unrealized = current_value - total_invested if current_value is not None else None
-    total_profit_loss = realized + unrealized if unrealized is not None else None
+    unrealized = (
+        current_value - total_invested
+        if current_value is not None and total_invested is not None
+        else None
+    )
+    total_profit_loss = (
+        realized + unrealized
+        if realized is not None and unrealized is not None
+        else None
+    )
     return_percentage = (
         (total_profit_loss / total_invested) * Decimal("100")
         if total_invested and total_profit_loss is not None
@@ -370,6 +645,7 @@ def portfolio_analytics(holdings):
         "realized": realized,
         "total_profit_loss": total_profit_loss,
         "return_percentage": return_percentage,
+        "currency": portfolio_currency,
     }
 
 
@@ -407,11 +683,22 @@ def calculate_portfolio_risk(
     historical_by_stock = historical_by_stock or {}
 
     alerts = []
-    priced_holdings = [
+    priced_candidates = [
         holding for holding in holdings
         if holding.get("market_value") is not None
         and Decimal(str(holding["market_value"])) > 0
     ]
+    priced_currencies = {
+        holding.get("price_currency") or holding.get("currency")
+        for holding in priced_candidates
+    }
+    currency_consistent = (
+        bool(priced_candidates)
+        and None not in priced_currencies
+        and len(priced_currencies) == 1
+    )
+    priced_holdings = priced_candidates if currency_consistent else []
+    mixed_or_unknown_currency = bool(priced_candidates) and not currency_consistent
     total_market_value = sum(
         (Decimal(str(holding["market_value"])) for holding in priced_holdings),
         Decimal("0"),
@@ -462,6 +749,19 @@ def calculate_portfolio_risk(
             "message": (
                 f"{'; '.join(price_details)}. "
                 "Allocation and portfolio-wide risk cannot be scored confidently."
+            ),
+            "value": None,
+            "threshold": None,
+        })
+
+    if mixed_or_unknown_currency:
+        alerts.append({
+            "severity": "High",
+            "category": "Price data quality",
+            "title": "Portfolio currencies cannot be combined",
+            "message": (
+                "Some available holding values use different or unknown currencies. "
+                "They are excluded from combined allocation and risk calculations."
             ),
             "value": None,
             "threshold": None,

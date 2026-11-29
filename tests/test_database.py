@@ -1,6 +1,7 @@
 import json
 from datetime import date, timedelta
 from decimal import Decimal, ROUND_HALF_UP
+from io import BytesIO
 from unittest.mock import MagicMock, Mock, patch
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlparse
@@ -28,8 +29,10 @@ from services.market_data_service import (
     get_twelve_data_time_series,
 )
 from services.transaction_service import (
+    currency_for_exchange,
     get_holdings,
     record_transaction,
+    realized_profit_loss_for_transactions,
     _position_from_transactions,
 )
 from services.analytics_service import (
@@ -38,6 +41,7 @@ from services.analytics_service import (
     import_historical_csv,
     portfolio_analytics,
     prepare_analytics_chart_data,
+    prepare_portfolio_performance_data,
     prepare_chart_data,
     upsert_historical_prices,
     calculate_portfolio_risk,
@@ -105,6 +109,181 @@ def test_analytics_chart_data_normalizes_valid_closes_and_requires_two_points():
     }
 
 
+def test_portfolio_performance_reconstructs_buys_and_sells_from_exact_closes():
+    transactions = [
+        {
+            "stock_id": 7,
+            "transaction_id": 1,
+            "transaction_type": "BUY",
+            "quantity": Decimal("2"),
+            "transaction_date": date(2026, 1, 1),
+            "currency": "USD",
+        },
+        {
+            "stock_id": 7,
+            "transaction_id": 2,
+            "transaction_type": "SELL",
+            "quantity": Decimal("0.5"),
+            "transaction_date": date(2026, 1, 3),
+            "currency": "USD",
+        },
+    ]
+    historical = {
+        7: [
+            {"price_date": date(2026, 1, 1), "close_price": Decimal("10")},
+            {"price_date": date(2026, 1, 2), "close_price": Decimal("11")},
+            {"price_date": date(2026, 1, 3), "close_price": Decimal("12")},
+        ]
+    }
+
+    chart = prepare_portfolio_performance_data(transactions, historical)
+
+    assert len(chart["charts"]) == 1
+    assert chart["charts"][0]["labels"] == [
+        "2026-01-01",
+        "2026-01-02",
+        "2026-01-03",
+    ]
+    assert chart["charts"][0]["currency"] == "USD"
+    assert chart["charts"][0]["datasets"] == [{
+        "label": "Portfolio value (USD)",
+        "data": [20.0, 22.0, 18.0],
+    }]
+    assert chart["message"] is None
+
+
+def test_portfolio_performance_leaves_gaps_for_missing_exact_date_prices():
+    transactions = [
+        {
+            "stock_id": 7,
+            "transaction_id": 1,
+            "transaction_type": "BUY",
+            "quantity": Decimal("1"),
+            "transaction_date": date(2026, 1, 1),
+            "currency": "USD",
+        },
+        {
+            "stock_id": 8,
+            "transaction_id": 2,
+            "transaction_type": "BUY",
+            "quantity": Decimal("1"),
+            "transaction_date": date(2026, 1, 1),
+            "currency": "USD",
+        },
+    ]
+    historical = {
+        7: [
+            {"price_date": date(2026, 1, 1), "close_price": Decimal("10")},
+            {"price_date": date(2026, 1, 3), "close_price": Decimal("12")},
+        ],
+        8: [
+            {"price_date": date(2026, 1, 1), "close_price": Decimal("20")},
+            {"price_date": date(2026, 1, 2), "close_price": Decimal("21")},
+            {"price_date": date(2026, 1, 3), "close_price": Decimal("22")},
+        ],
+    }
+
+    chart = prepare_portfolio_performance_data(transactions, historical)
+
+    assert chart["charts"][0]["datasets"][0]["data"] == [30.0, None, 34.0]
+
+
+def test_portfolio_performance_rejects_missing_transaction_fields_and_unknown_currency():
+    missing_date = prepare_portfolio_performance_data(
+        [{
+            "stock_id": 7,
+            "transaction_type": "BUY",
+            "quantity": Decimal("1"),
+            "currency": "USD",
+        }],
+        {},
+    )
+    unknown_currency = prepare_portfolio_performance_data(
+        [{
+            "stock_id": 7,
+            "transaction_type": "BUY",
+            "quantity": Decimal("1"),
+            "transaction_date": date(2026, 1, 1),
+            "currency": None,
+        }],
+        {
+            7: [
+                {"price_date": date(2026, 1, 1), "close_price": Decimal("10")},
+                {"price_date": date(2026, 1, 2), "close_price": Decimal("11")},
+            ]
+        },
+    )
+
+    assert not missing_date["charts"]
+    assert "invalid data" in missing_date["message"]
+    assert not unknown_currency["charts"]
+    assert "unknown currency" in unknown_currency["message"]
+
+
+def test_portfolio_performance_groups_currencies_separately():
+    transactions = [
+        {
+            "stock_id": 7,
+            "transaction_type": "BUY",
+            "quantity": Decimal("1"),
+            "transaction_date": date(2026, 1, 1),
+            "currency": "USD",
+        },
+        {
+            "stock_id": 8,
+            "transaction_type": "BUY",
+            "quantity": Decimal("1"),
+            "transaction_date": date(2026, 1, 1),
+            "currency": "INR",
+        },
+    ]
+
+    historical = {
+        7: [
+            {"price_date": date(2026, 1, 1), "close_price": Decimal("10")},
+            {"price_date": date(2026, 1, 2), "close_price": Decimal("11")},
+        ],
+        8: [
+            {"price_date": date(2026, 1, 1), "close_price": Decimal("20")},
+            {"price_date": date(2026, 1, 2), "close_price": Decimal("21")},
+        ],
+    }
+
+    chart = prepare_portfolio_performance_data(transactions, historical)
+
+    assert {item["currency"] for item in chart["charts"]} == {"USD", "INR"}
+    assert all(item["datasets"] for item in chart["charts"])
+    assert chart["message"] is None
+
+
+def test_portfolio_performance_explains_prices_before_purchase_dates():
+    transactions = [{
+        "stock_id": 7,
+        "transaction_type": "BUY",
+        "quantity": Decimal("1"),
+        "transaction_date": date(2026, 1, 3),
+        "currency": "USD",
+    }]
+    historical = {
+        7: [
+            {"price_date": date(2026, 1, 1), "close_price": Decimal("10")},
+            {"price_date": date(2026, 1, 2), "close_price": Decimal("11")},
+        ]
+    }
+
+    chart = prepare_portfolio_performance_data(transactions, historical)
+
+    assert len(chart["charts"]) == 1
+    assert not chart["charts"][0]["datasets"]
+    assert "Not enough complete USD portfolio valuations" in chart["charts"][0]["message"]
+
+
+def test_currency_is_inferred_only_for_known_exchanges():
+    assert currency_for_exchange("NASDAQ") == "USD"
+    assert currency_for_exchange("NSE") == "INR"
+    assert currency_for_exchange("1") is None
+
+
 def test_portfolio_analytics_does_not_fabricate_value_without_prices():
     holdings = [
         {
@@ -112,6 +291,7 @@ def test_portfolio_analytics_does_not_fabricate_value_without_prices():
             "market_value": None,
             "unrealized_profit_loss": None,
             "realized_profit_loss": Decimal("25"),
+            "currency": "USD",
         }
     ]
 
@@ -124,12 +304,37 @@ def test_portfolio_analytics_does_not_fabricate_value_without_prices():
     assert result["return_percentage"] is None
 
 
+def test_portfolio_analytics_does_not_add_mixed_or_unknown_currencies():
+    holdings = [
+        {
+            "remaining_cost_basis": Decimal("1000"),
+            "market_value": None,
+            "unrealized_profit_loss": None,
+            "realized_profit_loss": Decimal("25"),
+            "currency": "INR",
+        },
+        {
+            "remaining_cost_basis": Decimal("100"),
+            "market_value": None,
+            "unrealized_profit_loss": None,
+            "realized_profit_loss": Decimal("0"),
+            "currency": "USD",
+        },
+    ]
+
+    result = portfolio_analytics(holdings)
+
+    assert result["currency"] is None
+    assert result["total_invested"] is None
+    assert result["realized"] is None
+
+
 def test_risk_concentration_below_at_and_above_threshold():
     holdings = [
-        {"stock_id": 1, "symbol": "A", "market_value": Decimal("25"), "price_status": "available"},
-        {"stock_id": 2, "symbol": "B", "market_value": Decimal("25"), "price_status": "available"},
-        {"stock_id": 3, "symbol": "C", "market_value": Decimal("25"), "price_status": "available"},
-        {"stock_id": 4, "symbol": "D", "market_value": Decimal("25"), "price_status": "available"},
+        {"stock_id": 1, "symbol": "A", "market_value": Decimal("25"), "price_status": "available", "currency": "USD"},
+        {"stock_id": 2, "symbol": "B", "market_value": Decimal("25"), "price_status": "available", "currency": "USD"},
+        {"stock_id": 3, "symbol": "C", "market_value": Decimal("25"), "price_status": "available", "currency": "USD"},
+        {"stock_id": 4, "symbol": "D", "market_value": Decimal("25"), "price_status": "available", "currency": "USD"},
     ]
     below = calculate_portfolio_risk(holdings, concentration_threshold=30)
     assert not any(
@@ -140,10 +345,10 @@ def test_risk_concentration_below_at_and_above_threshold():
 
     at_threshold = calculate_portfolio_risk(
         [
-            {"stock_id": 1, "symbol": "A", "market_value": Decimal("30"), "price_status": "available"},
-            {"stock_id": 2, "symbol": "B", "market_value": Decimal("30"), "price_status": "available"},
-            {"stock_id": 3, "symbol": "C", "market_value": Decimal("30"), "price_status": "available"},
-            {"stock_id": 4, "symbol": "D", "market_value": Decimal("10"), "price_status": "available"},
+            {"stock_id": 1, "symbol": "A", "market_value": Decimal("30"), "price_status": "available", "currency": "USD"},
+            {"stock_id": 2, "symbol": "B", "market_value": Decimal("30"), "price_status": "available", "currency": "USD"},
+            {"stock_id": 3, "symbol": "C", "market_value": Decimal("30"), "price_status": "available", "currency": "USD"},
+            {"stock_id": 4, "symbol": "D", "market_value": Decimal("10"), "price_status": "available", "currency": "USD"},
         ],
         concentration_threshold=30,
     )
@@ -154,8 +359,8 @@ def test_risk_concentration_below_at_and_above_threshold():
 
     above = calculate_portfolio_risk(
         [
-            {"stock_id": 1, "symbol": "A", "market_value": Decimal("31"), "price_status": "available"},
-            {"stock_id": 2, "symbol": "B", "market_value": Decimal("69"), "price_status": "available"},
+            {"stock_id": 1, "symbol": "A", "market_value": Decimal("31"), "price_status": "available", "currency": "USD"},
+            {"stock_id": 2, "symbol": "B", "market_value": Decimal("69"), "price_status": "available", "currency": "USD"},
         ],
         concentration_threshold=30,
     )
@@ -165,10 +370,35 @@ def test_risk_concentration_below_at_and_above_threshold():
     )
 
 
+def test_risk_does_not_combine_values_in_different_currencies():
+    result = calculate_portfolio_risk([
+        {
+            "stock_id": 1,
+            "symbol": "A",
+            "market_value": Decimal("100"),
+            "price_status": "available",
+            "currency": "USD",
+        },
+        {
+            "stock_id": 2,
+            "symbol": "B",
+            "market_value": Decimal("100"),
+            "price_status": "available",
+            "currency": "INR",
+        },
+    ])
+
+    assert result["priced_total"] == Decimal("0")
+    assert any(
+        alert["title"] == "Portfolio currencies cannot be combined"
+        for alert in result["alerts"]
+    )
+
+
 def test_risk_sector_and_missing_sector_handling():
     holdings = [
-        {"stock_id": 1, "symbol": "A", "market_value": Decimal("60"), "price_status": "available", "sector": "Technology"},
-        {"stock_id": 2, "symbol": "B", "market_value": Decimal("40"), "price_status": "available", "sector": "Technology"},
+        {"stock_id": 1, "symbol": "A", "market_value": Decimal("60"), "price_status": "available", "sector": "Technology", "currency": "USD"},
+        {"stock_id": 2, "symbol": "B", "market_value": Decimal("40"), "price_status": "available", "sector": "Technology", "currency": "USD"},
     ]
     sector_result = calculate_portfolio_risk(holdings, sector_threshold=50)
     assert sector_result["sector_status"] == "available"
@@ -178,7 +408,7 @@ def test_risk_sector_and_missing_sector_handling():
     )
 
     missing = calculate_portfolio_risk([
-        {"stock_id": 1, "symbol": "A", "market_value": Decimal("100"), "price_status": "available"},
+        {"stock_id": 1, "symbol": "A", "market_value": Decimal("100"), "price_status": "available", "currency": "USD"},
     ])
     assert missing["sector_status"] == "unavailable"
     assert any(
@@ -204,13 +434,13 @@ def test_risk_handles_missing_stale_empty_and_zero_value():
     assert empty["alerts"][0]["title"] == "No holdings to assess"
 
     zero = calculate_portfolio_risk([
-        {"stock_id": 1, "symbol": "A", "market_value": Decimal("0"), "price_status": "available"},
+        {"stock_id": 1, "symbol": "A", "market_value": Decimal("0"), "price_status": "available", "currency": "USD"},
     ])
     assert any(alert["title"] == "No reliable portfolio market value" for alert in zero["alerts"])
 
 
 def test_risk_drawdown_and_insufficient_history():
-    holding = {"stock_id": 1, "symbol": "A", "market_value": Decimal("100"), "price_status": "available"}
+    holding = {"stock_id": 1, "symbol": "A", "market_value": Decimal("100"), "price_status": "available", "currency": "USD"}
     insufficient = calculate_portfolio_risk(
         [holding],
         historical_by_stock={
@@ -234,7 +464,7 @@ def test_risk_drawdown_and_insufficient_history():
 
 
 def test_risk_volatility_requires_sufficient_returns():
-    holding = {"stock_id": 1, "symbol": "A", "market_value": Decimal("100"), "price_status": "available"}
+    holding = {"stock_id": 1, "symbol": "A", "market_value": Decimal("100"), "price_status": "available", "currency": "USD"}
     observations = [
         {"price_date": date(2026, 1, 1), "close_price": Decimal("100")},
         {"price_date": date(2026, 1, 2), "close_price": Decimal("90")},
@@ -487,6 +717,7 @@ def test_provider_history_validates_symbol_and_parses_only_valid_observations():
             start_date=date(2026, 11, 27),
             end_date=date(2026, 11, 30),
             api_key="test-key",
+            exchange="NASDAQ",
         )
 
     assert rows == [{
@@ -502,6 +733,7 @@ def test_provider_history_validates_symbol_and_parses_only_valid_observations():
     assert request_params["symbol"] == ["AAPL"]
     assert request_params["interval"] == ["1day"]
     assert request_params["outputsize"] == ["365"]
+    assert request_params["exchange"] == ["NASDAQ"]
     assert request_params["start_date"] == ["2026-11-27"]
     assert request_params["end_date"] == ["2026-11-30"]
     with pytest.raises(MarketDataError, match="invalid stock symbol"):
@@ -513,6 +745,34 @@ def test_provider_history_validates_symbol_and_parses_only_valid_observations():
             end_date=date(2026, 11, 30),
             api_key="test-key",
         )
+
+
+def test_provider_history_cache_is_scoped_by_normalized_exchange():
+    from services import market_data_service
+
+    market_data_service._TIME_SERIES_CACHE.clear()
+    response = MagicMock()
+    response.__enter__.return_value.read.return_value = json.dumps({
+        "status": "ok",
+        "values": [{
+            "datetime": "2026-11-27",
+            "open": "10",
+            "high": "12",
+            "low": "9",
+            "close": "11",
+            "volume": "1000",
+        }],
+    }).encode()
+
+    with patch(
+        "services.market_data_service.urlopen",
+        return_value=response,
+    ) as urlopen:
+        get_twelve_data_time_series("ABC", api_key="test-key", exchange=" XNAS ")
+        get_twelve_data_time_series("ABC", api_key="test-key", exchange="XNAS")
+        get_twelve_data_time_series("ABC", api_key="test-key", exchange="XNYS")
+
+    assert urlopen.call_count == 2
 
 
 def test_provider_history_requires_key_without_making_request():
@@ -544,6 +804,25 @@ def test_provider_history_http_errors_are_reported_safely(status_code, message):
             get_twelve_data_time_series("AAPL", api_key="test-key")
 
 
+def test_provider_history_http_error_log_redacts_api_key(capsys):
+    error = HTTPError(
+        "https://api.twelvedata.com/time_series",
+        500,
+        "provider error",
+        {},
+        BytesIO(b"Rejected API key: test-key"),
+    )
+
+    with patch("services.market_data_service.urlopen", side_effect=error):
+        with pytest.raises(MarketDataError):
+            get_twelve_data_time_series("AAPL", api_key="test-key")
+
+    output = capsys.readouterr().out
+    assert "TWELVE DATA HTTP STATUS: 500" in output
+    assert "Rejected API key: [REDACTED]" in output
+    assert "test-key" not in output
+
+
 def test_provider_history_empty_response_is_reported():
     from services import market_data_service
 
@@ -561,6 +840,7 @@ def test_provider_history_empty_response_is_reported():
 def test_apply_market_quotes_uses_usd_and_excludes_other_currencies():
     holdings = [{
         "symbol": "AAPL",
+        "currency": "USD",
         "current_quantity": Decimal("2"),
         "remaining_cost_basis": Decimal("200"),
         "realized_profit_loss": Decimal("0"),
@@ -754,6 +1034,29 @@ def test_full_sell_removes_holding_and_records_realized_profit():
     assert position["current_quantity"] == Decimal("0")
     assert position["remaining_cost_basis"] == Decimal("0")
     assert position["realized_profit_loss"] == Decimal("250")
+
+
+def test_realized_profit_includes_fully_closed_positions():
+    transactions = [
+        {
+            "stock_id": 7,
+            "transaction_id": 2,
+            "transaction_type": "SELL",
+            "quantity": Decimal("2"),
+            "price_per_share": Decimal("125"),
+            "transaction_date": date(2026, 1, 2),
+        },
+        {
+            "stock_id": 7,
+            "transaction_id": 1,
+            "transaction_type": "BUY",
+            "quantity": Decimal("2"),
+            "price_per_share": Decimal("100"),
+            "transaction_date": date(2026, 1, 1),
+        },
+    ]
+
+    assert realized_profit_loss_for_transactions(transactions) == Decimal("50")
 
 
 def test_missing_market_price_is_not_replaced_with_zero_or_cost():
@@ -983,6 +1286,8 @@ def test_holdings_calculate_buy_sell_weighted_average():
 
     holdings = get_holdings(connection, 42)
 
+    assert "WHERE t.user_id = %s" in cursor.execute.call_args_list[0].args[0]
+    assert cursor.execute.call_args_list[0].args[1] == (42,)
     assert holdings[0]["current_quantity"] == Decimal("15")
     assert holdings[0]["remaining_cost_basis"] == Decimal("1650")
     assert holdings[0]["average_cost"] == Decimal("110")

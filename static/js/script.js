@@ -10,19 +10,31 @@ document.querySelectorAll("[data-password-toggle]").forEach((toggle) => {
 const quantityInput = document.getElementById("quantity");
 const priceInput = document.getElementById("price_per_share");
 const totalElement = document.getElementById("transaction-total");
+const stockSelect = document.getElementById("stock_id");
 
 function updateTransactionTotal() {
     if (!quantityInput || !priceInput || !totalElement) {
         return;
     }
     const total = Number(quantityInput.value) * Number(priceInput.value);
-    totalElement.textContent = Number.isFinite(total) && total > 0
-        ? total.toLocaleString(undefined, { style: "currency", currency: "USD" })
-        : "—";
+    const currency = stockSelect?.selectedOptions[0]?.dataset.currency;
+    if (!Number.isFinite(total) || total <= 0) {
+        totalElement.textContent = "—";
+    } else if (currency) {
+        totalElement.textContent = total.toLocaleString(undefined, {
+            style: "currency",
+            currency,
+        });
+    } else {
+        totalElement.textContent = `Unit unknown: ${total.toLocaleString(undefined, {
+            maximumFractionDigits: 2,
+        })}`;
+    }
 }
 
 quantityInput?.addEventListener("input", updateTransactionTotal);
 priceInput?.addEventListener("input", updateTransactionTotal);
+stockSelect?.addEventListener("change", updateTransactionTotal);
 
 document.querySelectorAll("[data-range]").forEach((button) => {
     button.addEventListener("click", () => {
@@ -46,7 +58,6 @@ document.querySelectorAll("[data-range]").forEach((button) => {
 });
 
 const stockFilter = document.getElementById("stock-filter");
-const stockSelect = document.getElementById("stock_id");
 const stockFilterStatus = document.getElementById("stock-filter-status");
 
 stockFilter?.addEventListener("input", () => {

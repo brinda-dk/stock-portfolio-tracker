@@ -132,9 +132,9 @@ def test_history_fetch_saves_provider_rows_and_renders_chart():
     connection = Mock()
     stocks = [{
         "stock_id": 7,
-        "symbol": "AAPL",
-        "company_name": "Apple Inc.",
-        "exchange_name": "NASDAQ",
+        "symbol": "RELIANCE",
+        "company_name": "Reliance Industries Limited",
+        "exchange_name": "NSE",
     }]
     provider_rows = [{
         "price_date": "2026-01-01",
@@ -182,10 +182,11 @@ def test_history_fetch_saves_provider_rows_and_renders_chart():
     assert response.status_code == 200
     assert b"Fetched and saved 1 historical observation" in response.data
     fetch_history.assert_called_once_with(
-        "AAPL",
+        "RELIANCE",
         start_date=None,
         end_date=None,
         api_key="test-key",
+        exchange="NSE",
     )
     save_history.assert_called_once_with(connection, 7, provider_rows)
     assert connection.commit.call_count >= 1
@@ -282,6 +283,7 @@ def test_analytics_page_renders_chart_for_sufficient_history():
         "stock_id": 7,
         "symbol": "AAPL",
         "company_name": "Apple Inc.",
+        "currency": "USD",
         "current_quantity": Decimal("2"),
         "remaining_cost_basis": Decimal("200"),
         "realized_profit_loss": Decimal("0"),
@@ -299,6 +301,7 @@ def test_analytics_page_renders_chart_for_sufficient_history():
     with (
         patch("services.database.get_db_connection", return_value=Mock()),
         patch("services.transaction_service.get_holdings", return_value=[holding]),
+        patch("services.transaction_service.get_transaction_history", return_value=[]),
         patch("services.analytics_service.list_historical_closes", return_value=history),
         patch("services.market_data_service.get_twelve_data_quotes", return_value={}),
     ):
@@ -317,6 +320,7 @@ def test_analytics_page_explains_when_history_is_not_enough_to_plot():
     with (
         patch("services.database.get_db_connection", return_value=Mock()),
         patch("services.transaction_service.get_holdings", return_value=[]),
+        patch("services.transaction_service.get_transaction_history", return_value=[]),
         patch("services.analytics_service.list_historical_closes", return_value={}),
     ):
         response = client_session(app, user_id=12).get("/analytics")
@@ -324,6 +328,183 @@ def test_analytics_page_explains_when_history_is_not_enough_to_plot():
     assert response.status_code == 200
     assert b"There is not enough stored history to draw a line" in response.data
     assert b"id=\"analytics-chart\"" not in response.data
+
+
+def test_dashboard_renders_reconstructed_performance_for_authenticated_user():
+    from datetime import date
+    from decimal import Decimal
+
+    app = create_app()
+    connection = Mock()
+    transactions = [
+        {
+            "stock_id": 7,
+            "transaction_id": 1,
+            "transaction_type": "BUY",
+            "quantity": Decimal("2"),
+            "price_per_share": Decimal("10"),
+            "transaction_date": date(2026, 1, 1),
+            "currency": "USD",
+        },
+        {
+            "stock_id": 8,
+            "transaction_id": 2,
+            "transaction_type": "BUY",
+            "quantity": Decimal("1"),
+            "price_per_share": Decimal("20"),
+            "transaction_date": date(2026, 1, 1),
+            "currency": "INR",
+        },
+    ]
+    historical = {
+        7: [
+            {"price_date": date(2026, 1, 1), "close_price": Decimal("10")},
+            {"price_date": date(2026, 1, 2), "close_price": Decimal("12")},
+        ],
+        8: [
+            {"price_date": date(2026, 1, 1), "close_price": Decimal("20")},
+            {"price_date": date(2026, 1, 2), "close_price": Decimal("24")},
+        ],
+    }
+
+    with (
+        patch("services.database.get_db_connection", return_value=connection),
+        patch("services.transaction_service.get_holdings", return_value=[]),
+        patch(
+            "services.transaction_service.get_transaction_history",
+            return_value=transactions,
+        ) as transaction_query,
+        patch(
+            "services.analytics_service.list_historical_closes",
+            return_value=historical,
+        ) as history_query,
+        patch("services.market_data_service.get_twelve_data_quotes", return_value={}),
+    ):
+        response = client_session(app, user_id=42).get("/dashboard")
+
+    assert response.status_code == 200
+    assert b"id=\"portfolio-performance-chart-0\"" in response.data
+    assert b"id=\"portfolio-performance-chart-1\"" in response.data
+    assert b"Portfolio value (USD)" in response.data
+    assert b"Portfolio value (INR)" in response.data
+    assert b"2026-01-01" in response.data
+    assert b"2026-01-02" in response.data
+    assert b"20.0" in response.data
+    assert b"24.0" in response.data
+    transaction_query.assert_called_once_with(connection, 42)
+    history_query.assert_called_once_with(connection, [7, 8])
+
+
+def test_dashboard_explains_performance_when_currency_or_history_is_missing():
+    from datetime import date
+    from decimal import Decimal
+
+    app = create_app()
+    transactions = [{
+        "stock_id": 7,
+        "transaction_id": 1,
+        "transaction_type": "BUY",
+        "quantity": Decimal("10"),
+        "price_per_share": Decimal("100"),
+        "transaction_date": date(2026, 1, 1),
+        "currency": None,
+    }]
+
+    with (
+        patch("services.database.get_db_connection", return_value=Mock()),
+        patch("services.transaction_service.get_holdings", return_value=[]),
+        patch(
+            "services.transaction_service.get_transaction_history",
+            return_value=transactions,
+        ),
+        patch("services.analytics_service.list_historical_closes", return_value={}),
+        patch("services.market_data_service.get_twelve_data_quotes", return_value={}),
+    ):
+        response = client_session(app, user_id=42).get("/dashboard")
+
+    assert response.status_code == 200
+    assert b"portfolio-performance-empty" in response.data
+    assert b"Some transactions have an unknown currency" in response.data
+    assert b"Your performance curve will appear here once you add holdings" not in response.data
+
+
+def test_transaction_history_renders_missing_values_as_unavailable():
+    app = create_app()
+    connection = Mock()
+    stocks = [{
+        "stock_id": 8,
+        "symbol": "INFY",
+        "company_name": "Infosys",
+        "exchange_name": "1",
+        "currency": None,
+    }]
+    history = [{
+        "stock_id": 8,
+        "symbol": "INFY",
+        "company_name": "Infosys",
+        "exchange_name": "1",
+        "currency": None,
+        "transaction_type": "BUY",
+        "quantity": None,
+        "price_per_share": None,
+        "transaction_date": None,
+    }]
+
+    with (
+        patch("services.database.get_db_connection", return_value=connection),
+        patch("services.transaction_service.list_stocks", return_value=stocks),
+        patch(
+            "services.transaction_service.get_transaction_history",
+            return_value=history,
+        ) as history_query,
+    ):
+        response = client_session(app, user_id=42).get("/transactions")
+
+    assert response.status_code == 200
+    assert b"INFY" in response.data
+    assert b"\xe2\x80\x94" in response.data
+    history_query.assert_called_once_with(connection, 42, {})
+
+
+def test_transaction_history_displays_stored_date_and_value():
+    from datetime import date
+    from decimal import Decimal
+
+    app = create_app()
+    connection = Mock()
+    stocks = [{
+        "stock_id": 8,
+        "symbol": "INFY",
+        "company_name": "Infosys",
+        "exchange_name": "1",
+        "currency": None,
+    }]
+    history = [{
+        "stock_id": 8,
+        "symbol": "INFY",
+        "company_name": "Infosys",
+        "exchange_name": "1",
+        "currency": None,
+        "transaction_type": "BUY",
+        "quantity": Decimal("10"),
+        "price_per_share": Decimal("100"),
+        "transaction_date": date(2026, 11, 10),
+    }]
+
+    with (
+        patch("services.database.get_db_connection", return_value=connection),
+        patch("services.transaction_service.list_stocks", return_value=stocks),
+        patch(
+            "services.transaction_service.get_transaction_history",
+            return_value=history,
+        ),
+    ):
+        response = client_session(app, user_id=42).get("/transactions")
+
+    assert response.status_code == 200
+    assert b"10 Nov 2026" in response.data
+    assert b"1,000.00" in response.data
+    assert b"Unit unknown" in response.data
 
 
 def test_registration_hashes_password_and_redirects_to_login():
@@ -388,6 +569,7 @@ def test_login_sets_session_and_logout_clears_it():
     with (
         patch("services.database.get_db_connection", return_value=connection),
         patch("services.transaction_service.get_holdings", return_value=[]),
+        patch("services.transaction_service.get_transaction_history", return_value=[]),
     ):
         client = app.test_client()
         login_response = client.post(
@@ -746,6 +928,7 @@ def test_dashboard_uses_live_usd_quote_and_excludes_non_usd_from_totals():
         "stock_id": 7,
         "symbol": "AAPL",
         "company_name": "Apple Inc.",
+        "currency": "USD",
         "current_quantity": Decimal("2"),
         "average_cost": Decimal("100"),
         "remaining_cost_basis": Decimal("200"),
@@ -762,6 +945,7 @@ def test_dashboard_uses_live_usd_quote_and_excludes_non_usd_from_totals():
     with (
         patch("services.database.get_db_connection", return_value=Mock()),
         patch("services.transaction_service.get_holdings", return_value=[holding]),
+        patch("services.transaction_service.get_transaction_history", return_value=[]),
         patch("services.analytics_service.list_historical_closes", return_value={}),
         patch(
             "services.market_data_service.get_twelve_data_quotes",
@@ -778,7 +962,7 @@ def test_dashboard_uses_live_usd_quote_and_excludes_non_usd_from_totals():
         response = client_session(app, user_id=12).get("/dashboard")
 
     assert response.status_code == 200
-    assert b"$250.00" in response.data
+    assert b"USD 250.00" in response.data
     assert b"Latest provider quote" in response.data
 
 
@@ -791,6 +975,7 @@ def test_dashboard_shows_unavailable_market_data_without_crashing():
         "stock_id": 7,
         "symbol": "AAPL",
         "company_name": "Apple Inc.",
+        "currency": "USD",
         "current_quantity": Decimal("2"),
         "average_cost": Decimal("100"),
         "remaining_cost_basis": Decimal("200"),
@@ -807,6 +992,7 @@ def test_dashboard_shows_unavailable_market_data_without_crashing():
     with (
         patch("services.database.get_db_connection", return_value=Mock()),
         patch("services.transaction_service.get_holdings", return_value=[holding]),
+        patch("services.transaction_service.get_transaction_history", return_value=[]),
         patch("services.analytics_service.list_historical_closes", return_value={}),
         patch(
             "services.market_data_service.get_twelve_data_quotes",
@@ -822,7 +1008,7 @@ def test_dashboard_shows_unavailable_market_data_without_crashing():
 
     assert response.status_code == 200
     assert b"Live market data is unavailable" in response.data
-    assert b"$180.00" in response.data
+    assert b"USD 180.00" in response.data
 
 
 def test_transactions_route_requires_login():
@@ -920,7 +1106,7 @@ def test_transaction_form_renders_stock_id_and_readable_label():
         response = client_session(app, user_id=12).get("/transactions")
 
     assert response.status_code == 200
-    assert b'<option value="7" data-search="AAPL Apple Inc. NASDAQ">AAPL' in response.data
+    assert b'<option value="7" data-search="AAPL Apple Inc. NASDAQ" data-currency="">AAPL' in response.data
     assert b"Apple Inc." in response.data
     assert b"NASDAQ" in response.data
     assert b'data-search="AAPL Apple Inc. NASDAQ"' in response.data

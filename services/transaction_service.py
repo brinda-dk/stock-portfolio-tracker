@@ -10,6 +10,31 @@ ZERO = Decimal("0")
 QUANTITY_PRECISION = Decimal("0.000001")
 PRICE_PRECISION = Decimal("0.000001")
 
+_EXCHANGE_CURRENCIES = {
+    "bse": "INR",
+    "bseindia": "INR",
+    "bombaystockexchange": "INR",
+    "nse": "INR",
+    "nseindia": "INR",
+    "nationalstockexchangelimited": "INR",
+    "nasdaq": "USD",
+    "nasdaqcapitalmarket": "USD",
+    "nasdaqglobalmarket": "USD",
+    "nasdaqglobalselectmarket": "USD",
+    "nyse": "USD",
+    "nyseamerican": "USD",
+    "nysearca": "USD",
+}
+
+
+def currency_for_exchange(exchange_name):
+    normalized = "".join(
+        character.lower()
+        for character in str(exchange_name or "")
+        if character.isalnum()
+    )
+    return _EXCHANGE_CURRENCIES.get(normalized)
+
 
 def new_submission_token() -> str:
     return token_urlsafe(24)
@@ -25,7 +50,10 @@ def list_stocks(connection: MySQLConnection):
             ORDER BY symbol
             """
         )
-        return cursor.fetchall()
+        stocks = cursor.fetchall()
+        for stock in stocks:
+            stock["currency"] = currency_for_exchange(stock.get("exchange_name"))
+        return stocks
     finally:
         cursor.close()
 
@@ -141,6 +169,7 @@ def get_transaction_history(connection: MySQLConnection, user_id: int, filters=N
         cursor.execute(
             f"""
             SELECT t.transaction_id, t.stock_id, s.symbol, s.company_name,
+                   s.exchange_name,
                    t.transaction_type, t.quantity, t.price_per_share,
                    t.transaction_date
             FROM transactions AS t
@@ -150,7 +179,12 @@ def get_transaction_history(connection: MySQLConnection, user_id: int, filters=N
             """,
             tuple(parameters),
         )
-        return cursor.fetchall()
+        history = cursor.fetchall()
+        for transaction in history:
+            transaction["currency"] = currency_for_exchange(
+                transaction.get("exchange_name")
+            )
+        return history
     finally:
         cursor.close()
 
@@ -160,7 +194,8 @@ def get_holdings(connection: MySQLConnection, user_id: int):
     try:
         cursor.execute(
             """
-            SELECT t.stock_id, s.symbol, s.company_name, t.transaction_type,
+            SELECT t.stock_id, s.symbol, s.company_name, s.exchange_name,
+                   t.transaction_type,
                    t.quantity, t.price_per_share, t.transaction_date,
                    t.transaction_id
             FROM transactions AS t
@@ -233,6 +268,10 @@ def get_holdings(connection: MySQLConnection, user_id: int):
                 "stock_id": stock_id,
                 "symbol": stock_transactions[0]["symbol"],
                 "company_name": stock_transactions[0]["company_name"],
+                "exchange_name": stock_transactions[0].get("exchange_name"),
+                "currency": currency_for_exchange(
+                    stock_transactions[0].get("exchange_name")
+                ),
                 "bought_quantity": position["bought_quantity"],
                 "sold_quantity": position["sold_quantity"],
                 "current_quantity": position["current_quantity"],
@@ -274,9 +313,20 @@ def get_realized_profit_loss(connection: MySQLConnection, user_id: int) -> Decim
     finally:
         cursor.close()
 
+    return realized_profit_loss_for_transactions(transactions)
+
+
+def realized_profit_loss_for_transactions(transactions) -> Decimal:
     grouped = defaultdict(list)
     for transaction in transactions:
         grouped[transaction["stock_id"]].append(transaction)
+    for stock_transactions in grouped.values():
+        stock_transactions.sort(
+            key=lambda item: (
+                item["transaction_date"],
+                item["transaction_id"],
+            )
+        )
     return sum(
         (
             _position_from_transactions(stock_transactions)["realized_profit_loss"]

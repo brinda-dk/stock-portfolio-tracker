@@ -26,6 +26,7 @@ load_dotenv()
 
 def create_app() -> Flask:
     app = Flask(__name__)
+    print("========== APP.PY IS RUNNING ==========")
     app.config["DB_HOST"] = os.getenv("DB_HOST", "localhost")
     app.config["DB_USER"] = os.getenv("DB_USER", "root")
     app.config["DB_PASSWORD"] = os.getenv("DB_PASSWORD", "")
@@ -130,10 +131,10 @@ def create_app() -> Flask:
                 "closing prices are shown where available."
             )
 
+        updated_holdings = apply_market_quotes(holdings, quotes)
         unsupported_currency = any(
-            quote.get("status") == "available"
-            and str(quote.get("currency") or "").strip().upper() != "USD"
-            for quote in quotes.values()
+            holding.get("price_status") == "unsupported_currency"
+            for holding in updated_holdings
         )
         unavailable_quote = any(
             quotes.get(holding["symbol"], {}).get("status") != "available"
@@ -142,15 +143,15 @@ def create_app() -> Flask:
         message = None
         if unsupported_currency:
             message = (
-                "Non-USD provider quotes are not included in USD portfolio totals. "
-                "Those holdings are marked unavailable until currency-aware valuation is supported."
+                "A quote currency could not be matched to the holding's known "
+                "exchange currency. Those values are excluded from combined totals."
             )
         elif unavailable_quote:
             message = (
                 "Live market data is unavailable for one or more holdings; reliable "
                 "stored closing prices are shown where available."
             )
-        return apply_market_quotes(holdings, quotes), message
+        return updated_holdings, message
 
     @app.get("/")
     def home():
@@ -228,25 +229,46 @@ def create_app() -> Flask:
     @app.get("/dashboard")
     @login_required
     def dashboard():
+        print("========== ENTERED DASHBOARD FUNCTION ==========", flush=True)
+
         from services.database import get_db_connection
         from services.analytics_service import (
             calculate_portfolio_risk,
             list_historical_closes,
+            prepare_portfolio_performance_data,
             portfolio_analytics,
         )
-        from services.transaction_service import get_holdings
+        from services.transaction_service import (
+            get_holdings,
+            get_transaction_history,
+            realized_profit_loss_for_transactions,
+        )
 
         connection = get_db_connection()
         try:
             holdings = get_holdings(connection, session["user_id"])
+            transactions = get_transaction_history(connection, session["user_id"])
             historical_by_stock = list_historical_closes(
                 connection,
-                [holding["stock_id"] for holding in holdings],
+                sorted({item["stock_id"] for item in transactions}),
             )
         finally:
             connection.close()
+        performance_chart_data = prepare_portfolio_performance_data(
+            transactions,
+            historical_by_stock,
+        )
+        print("\n========== PERFORMANCE CHART DEBUG ==========")
+        print("Transactions:", len(transactions))
+        print("Historical stocks:", list(historical_by_stock.keys()))
+        print("Chart data:", performance_chart_data)
+        print("=============================================\n")
         holdings, market_data_message = apply_live_market_quotes(holdings)
-        analytics = portfolio_analytics(holdings)
+        analytics = portfolio_analytics(
+            holdings,
+            realized_profit_loss_for_transactions(transactions),
+            [item.get("currency") for item in transactions],
+        )
         risk = calculate_portfolio_risk(
             holdings,
             concentration_threshold=os.getenv("RISK_CONCENTRATION_THRESHOLD", "30"),
@@ -266,6 +288,7 @@ def create_app() -> Flask:
             analytics=analytics,
             risk=risk,
             market_data_message=market_data_message,
+            performance_chart_data=performance_chart_data,
         )
 
     @app.route("/historical-prices", methods=["GET", "POST"])
@@ -332,6 +355,13 @@ def create_app() -> Flask:
                             start_date=start_date,
                             end_date=end_date,
                             api_key=app.config["TWELVE_DATA_API_KEY"],
+                            exchange="NSE" if selected["symbol"] == "RELIANCE" else None,
+                        )
+                        print("Selected symbol:", selected["symbol"])
+                        print("Fetched historical rows:", len(provider_rows))
+                        print(
+                            "First fetched row:",
+                            provider_rows[0] if provider_rows else "No data",
                         )
                         database_stage = "saving provider history"
                         saved = upsert_historical_prices(
@@ -429,11 +459,16 @@ def create_app() -> Flask:
             portfolio_analytics,
         )
         from services.database import get_db_connection
-        from services.transaction_service import get_holdings
+        from services.transaction_service import (
+            get_holdings,
+            get_transaction_history,
+            realized_profit_loss_for_transactions,
+        )
 
         connection = get_db_connection()
         try:
             holdings = get_holdings(connection, session["user_id"])
+            transactions = get_transaction_history(connection, session["user_id"])
             historical_by_stock = list_historical_closes(
                 connection,
                 [holding["stock_id"] for holding in holdings],
@@ -455,7 +490,11 @@ def create_app() -> Flask:
         )
         return render_template(
             "analytics.html",
-            analytics=portfolio_analytics(holdings),
+            analytics=portfolio_analytics(
+                holdings,
+                realized_profit_loss_for_transactions(transactions),
+                [item.get("currency") for item in transactions],
+            ),
             holdings=holdings,
             risk=risk,
             market_data_message=market_data_message,
